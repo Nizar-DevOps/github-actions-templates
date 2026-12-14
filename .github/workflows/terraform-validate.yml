@@ -1,0 +1,44 @@
+name: Terraform Validation
+
+on:
+  workflow_call:
+    inputs:
+      working_directory:
+        description: Terraform root directory
+        required: true
+        type: string
+
+      terraform_version:
+        description: Terraform version
+        required: false
+        type: string
+        default: "1.14.0"
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: Terraform Validate
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout application repository
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ inputs.terraform_version }}
+
+      - name: Check Terraform formatting
+        working-directory: ${{ inputs.working_directory }}
+        run: terraform fmt -check -recursive
+
+      - name: Initialize Terraform
+        working-directory: ${{ inputs.working_directory }}
+        run: terraform init -backend=false -input=false
+
+      - name: Validate Terraform
+        working-directory: ${{ inputs.working_directory }}
+        run: terraform validate
