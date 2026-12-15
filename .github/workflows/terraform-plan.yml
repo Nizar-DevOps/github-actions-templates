@@ -21,7 +21,11 @@ on:
         required: false
         type: string
         default: DEV
-
+      deployment_action:
+        description: "Deployment action that generated the plan"
+        required: false
+        type: string
+        default: "PLAN_ONLY"
       terraform_version:
         required: false
         type: string
@@ -91,11 +95,33 @@ jobs:
           ARM_TENANT_ID: ${{ inputs.azure_tenant_id }}
           ARM_SUBSCRIPTION_ID: ${{ inputs.azure_subscription_id }}
         run: terraform init -input=false -lockfile=readonly
+# ========================================
+      # 5. VALIDATE REQUEST
+      # ========================================
+
+      - name: Validate Plan Request
+        if: inputs.save_plan
+        env:
+          TARGET_ENV: ${{ inputs.environment }}
+          DEPLOYMENT_ACTION: ${{ inputs.deployment_action }}
+        run: |
+          set -euo pipefail
+
+          if [ "$TARGET_ENV" != "DEV" ]; then
+            echo "::error::Only DEV is currently supported"
+            exit 1
+          fi
+
+          if [ "$DEPLOYMENT_ACTION" != "PLAN_ONLY" ]; then
+            echo "::error::Only PLAN_ONLY can generate saved plans"
+            exit 1
+          fi
+
+          echo "Plan request validated"
 
       # ========================================
       # 5. TERRAFORM PLAN
       # ========================================
-
       - name: Terraform Plan
         working-directory: ${{ inputs.working_directory }}
         env:
@@ -117,35 +143,59 @@ jobs:
       # ========================================
       # 6. GENERATE PLAN METADATA
       # ========================================
-
       - name: Prepare Plan Artifact
         if: inputs.save_plan
         working-directory: ${{ inputs.working_directory }}
         env:
           TARGET_ENV: ${{ inputs.environment }}
+          DEPLOYMENT_ACTION: ${{ inputs.deployment_action }}
+
         run: |
           set -euo pipefail
 
+          # Validate deployment action
+          if [ "$DEPLOYMENT_ACTION" != "PLAN_ONLY" ]; then
+            echo "::error::Only PLAN_ONLY can generate a reviewed plan"
+            exit 1
+          fi
+
+          # Verify saved plan exists
+          test -f tfplan
+
+          # Generate checksum
           sha256sum tfplan > tfplan.sha256
 
+          # Generate metadata
           echo "$GITHUB_SHA" > plan-commit.txt
           echo "$TARGET_ENV" > plan-environment.txt
+          echo "$GITHUB_RUN_ID" > plan-run-id.txt
+          echo "$DEPLOYMENT_ACTION" > plan-action.txt
+
+          terraform version -json |
+            jq -r '.terraform_version' > plan-terraform-version.txt
+
+          date -u +"%Y-%m-%dT%H:%M:%SZ" > plan-created-at.txt
 
           echo "Terraform plan metadata generated"
-
       # ========================================
       # 7. UPLOAD PLAN ARTIFACT
       # ========================================
-
       - name: Upload Terraform Plan
         if: inputs.save_plan
         uses: actions/upload-artifact@v4
+
         with:
           name: ${{ inputs.plan_artifact }}
+
           path: |
             ${{ inputs.working_directory }}/tfplan
             ${{ inputs.working_directory }}/tfplan.sha256
             ${{ inputs.working_directory }}/plan-commit.txt
             ${{ inputs.working_directory }}/plan-environment.txt
+            ${{ inputs.working_directory }}/plan-run-id.txt
+            ${{ inputs.working_directory }}/plan-action.txt
+            ${{ inputs.working_directory }}/plan-terraform-version.txt
+            ${{ inputs.working_directory }}/plan-created-at.txt
+
           retention-days: 1
           if-no-files-found: error
