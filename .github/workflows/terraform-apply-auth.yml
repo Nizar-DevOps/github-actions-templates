@@ -4,18 +4,7 @@ on:
   workflow_call:
     inputs:
       environment:
-        required: true
-        type: string
-
-      azure_client_id:
-        required: true
-        type: string
-
-      azure_tenant_id:
-        required: true
-        type: string
-
-      azure_subscription_id:
+        description: "Target GitHub environment"
         required: true
         type: string
 
@@ -26,19 +15,46 @@ permissions:
 jobs:
   apply-auth:
     name: Verify Terraform Apply Identity
+
     runs-on: ubuntu-latest
 
-    environment: ${{ inputs.environment }}
+    environment:
+      name: ${{ inputs.environment }}
 
     steps:
-      - name: Azure Login
+
+      - name: Verify Azure configuration
+        env:
+          CLIENT_ID: ${{ vars.AZURE_APPLY_CLIENT_ID }}
+          TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+          SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+        run: |
+          test -n "$CLIENT_ID" || {
+            echo "::error::AZURE_APPLY_CLIENT_ID missing"
+            exit 1
+          }
+
+          test -n "$TENANT_ID" || {
+            echo "::error::AZURE_TENANT_ID missing"
+            exit 1
+          }
+
+          test -n "$SUBSCRIPTION_ID" || {
+            echo "::error::AZURE_SUBSCRIPTION_ID missing"
+            exit 1
+          }
+
+          echo "Azure DEV environment configuration verified"
+
+      - name: Azure Login using OIDC
         uses: azure/login@v2
         with:
-          client-id: ${{ inputs.azure_client_id }}
-          tenant-id: ${{ inputs.azure_tenant_id }}
-          subscription-id: ${{ inputs.azure_subscription_id }}
+          client-id: ${{ vars.AZURE_APPLY_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
 
-      - name: Verify Azure identity
+      - name: Verify Azure subscription
         run: |
           az account show \
             --query "{Name:name,State:state}" \
