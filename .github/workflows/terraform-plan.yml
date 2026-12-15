@@ -50,11 +50,17 @@ jobs:
 
     steps:
 
-      # 1. Checkout application repository
+      # ========================================
+      # 1. CHECKOUT
+      # ========================================
+
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      # 2. Azure OIDC authentication
+      # ========================================
+      # 2. AZURE OIDC AUTHENTICATION
+      # ========================================
+
       - name: Azure Login
         uses: azure/login@v2
         with:
@@ -62,11 +68,84 @@ jobs:
           tenant-id: ${{ inputs.azure_tenant_id }}
           subscription-id: ${{ inputs.azure_subscription_id }}
 
-      # 3. Install Terraform
+      # ========================================
+      # 3. SETUP TERRAFORM
+      # ========================================
+
       - name: Setup Terraform
         uses: hashicorp/setup-terraform@v3
         with:
           terraform_version: ${{ inputs.terraform_version }}
           terraform_wrapper: false
 
-      # 4
+      # ========================================
+      # 4. TERRAFORM INIT
+      # ========================================
+
+      - name: Terraform Init
+        working-directory: ${{ inputs.working_directory }}
+        env:
+          ARM_USE_OIDC: "true"
+          ARM_USE_AZUREAD: "true"
+          ARM_CLIENT_ID: ${{ inputs.azure_client_id }}
+          ARM_TENANT_ID: ${{ inputs.azure_tenant_id }}
+          ARM_SUBSCRIPTION_ID: ${{ inputs.azure_subscription_id }}
+        run: terraform init -input=false -lockfile=readonly
+
+      # ========================================
+      # 5. TERRAFORM PLAN
+      # ========================================
+
+      - name: Terraform Plan
+        working-directory: ${{ inputs.working_directory }}
+        env:
+          ARM_USE_OIDC: "true"
+          ARM_USE_AZUREAD: "true"
+          ARM_CLIENT_ID: ${{ inputs.azure_client_id }}
+          ARM_TENANT_ID: ${{ inputs.azure_tenant_id }}
+          ARM_SUBSCRIPTION_ID: ${{ inputs.azure_subscription_id }}
+          SAVE_PLAN: ${{ inputs.save_plan }}
+        run: |
+          set -euo pipefail
+
+          if [ "$SAVE_PLAN" = "true" ]; then
+            terraform plan -input=false -out=tfplan
+          else
+            terraform plan -input=false -no-color
+          fi
+
+      # ========================================
+      # 6. GENERATE PLAN METADATA
+      # ========================================
+
+      - name: Prepare Plan Artifact
+        if: inputs.save_plan
+        working-directory: ${{ inputs.working_directory }}
+        env:
+          TARGET_ENV: ${{ inputs.environment }}
+        run: |
+          set -euo pipefail
+
+          sha256sum tfplan > tfplan.sha256
+
+          echo "$GITHUB_SHA" > plan-commit.txt
+          echo "$TARGET_ENV" > plan-environment.txt
+
+          echo "Terraform plan metadata generated"
+
+      # ========================================
+      # 7. UPLOAD PLAN ARTIFACT
+      # ========================================
+
+      - name: Upload Terraform Plan
+        if: inputs.save_plan
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.plan_artifact }}
+          path: |
+            ${{ inputs.working_directory }}/tfplan
+            ${{ inputs.working_directory }}/tfplan.sha256
+            ${{ inputs.working_directory }}/plan-commit.txt
+            ${{ inputs.working_directory }}/plan-environment.txt
+          retention-days: 1
+          if-no-files-found: error
