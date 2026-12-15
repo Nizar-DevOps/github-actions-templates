@@ -28,9 +28,20 @@ jobs:
         with:
           api-key: ${{ secrets.INFRACOST_API_KEY }}
 
+      - name: Verify API key availability
+        env:
+          INFRACOST_API_KEY: ${{ secrets.INFRACOST_API_KEY }}
+        run: |
+          if [ -z "$INFRACOST_API_KEY" ]; then
+            echo "::error::INFRACOST_API_KEY is missing"
+            exit 1
+          fi
+          echo "Infracost API key is available"
+
       - name: Estimate infrastructure cost
         env:
           INFRACOST_API_KEY: ${{ secrets.INFRACOST_API_KEY }}
+          INFRACOST_CURRENCY: EUR
         run: |
           infracost breakdown \
             --path "${{ inputs.working_directory }}" \
