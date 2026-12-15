@@ -75,43 +75,30 @@ jobs:
       # 2. VERIFY SOURCE WORKFLOW RUN
       # ========================================
 
-            - name: Verify source workflow run
+      - name: Verify source workflow run
         env:
           GH_TOKEN: ${{ github.token }}
           PLAN_RUN_ID: ${{ inputs.plan_run_id }}
           EXPECTED_COMMIT: ${{ inputs.expected_commit }}
+
+        shell: bash
+
         run: |
           set -euo pipefail
 
-          RUN_JSON=$(gh api \
-            "repos/$GITHUB_REPOSITORY/actions/runs/$PLAN_RUN_ID")
+          RUN_JSON=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${PLAN_RUN_ID}")
 
           echo "Source workflow information:"
-
-          echo "$RUN_JSON" | jq '{
-            id,
-            name,
-            event,
-            status,
-            conclusion,
-            head_branch,
-            head_sha,
-            path
-          }'
+          echo "$RUN_JSON" | jq '{id, name, event, conclusion, head_branch, head_sha, path}'
 
           echo "$RUN_JSON" | jq -e \
             --arg sha "$EXPECTED_COMMIT" \
-            '
-              .event == "workflow_dispatch"
-              and .conclusion == "success"
-              and .head_branch == "main"
-              and .head_sha == $sha
-              and (
-                .path == ".github/workflows/terraform-deploy.yml"
-                or
-                .path == ".github/workflows/terraform-deploy.yml@main"
-              )
-            ' > /dev/null
+            '.event == "workflow_dispatch"
+             and .conclusion == "success"
+             and .head_branch == "main"
+             and .head_sha == $sha
+             and (.path | endswith("terraform-deploy.yml"))' \
+            > /dev/null
 
           echo "Source workflow verified"
 
