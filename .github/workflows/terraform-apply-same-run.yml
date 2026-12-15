@@ -4,22 +4,32 @@ on:
   workflow_call:
     inputs:
       environment:
+        description: Target environment
         required: true
         type: string
 
       working_directory:
+        description: Terraform working directory
         required: true
         type: string
 
       terraform_version:
+        description: Terraform version
         required: true
         type: string
 
       plan_artifact:
+        description: Saved Terraform plan artifact
+        required: true
+        type: string
+
+      deployment_action:
+        description: Requested deployment action
         required: true
         type: string
 
       dry_run:
+        description: Verify plan without applying
         required: false
         type: boolean
         default: true
@@ -38,18 +48,38 @@ jobs:
       name: ${{ inputs.environment }}
 
     steps:
+
+      # ========================================
+      # 1. VERIFY DEPLOYMENT CONTEXT
+      # ========================================
+
       - name: Verify deployment context
+        shell: bash
         env:
           TARGET_ENV: ${{ inputs.environment }}
+          DEPLOY_ACTION: ${{ inputs.deployment_action }}
         run: |
           set -euo pipefail
 
           test "$GITHUB_EVENT_NAME" = "workflow_dispatch"
           test "$GITHUB_REF" = "refs/heads/main"
           test "$TARGET_ENV" = "DEV"
+          test "$DEPLOY_ACTION" = "PLAN_APPLY"
+
+          echo "Deployment context verified"
+
+      # ========================================
+      # 2. CHECKOUT
+      # ========================================
 
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # ========================================
+      # 3. DOWNLOAD SAVED PLAN
+      # ========================================
 
       - name: Download Terraform Plan
         uses: actions/download-artifact@v4
@@ -57,7 +87,12 @@ jobs:
           name: ${{ inputs.plan_artifact }}
           path: ${{ inputs.working_directory }}
 
+      # ========================================
+      # 4. VERIFY SAVED PLAN
+      # ========================================
+
       - name: Verify saved plan
+        shell: bash
         working-directory: ${{ inputs.working_directory }}
         env:
           TARGET_ENV: ${{ inputs.environment }}
@@ -72,6 +107,7 @@ jobs:
           test -f plan-run-id.txt
           test -f plan-action.txt
           test -f plan-terraform-version.txt
+          test -f plan-created-at.txt
 
           sha256sum --check tfplan.sha256
 
@@ -83,6 +119,29 @@ jobs:
 
           echo "Saved Terraform plan verified"
 
+      # ========================================
+      # 5. VERIFY AZURE VARIABLES
+      # ========================================
+
+      - name: Verify Azure configuration
+        shell: bash
+        env:
+          CLIENT_ID: ${{ vars.AZURE_APPLY_CLIENT_ID }}
+          TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+          SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+        run: |
+          set -euo pipefail
+
+          test -n "$CLIENT_ID"
+          test -n "$TENANT_ID"
+          test -n "$SUBSCRIPTION_ID"
+
+          echo "Azure configuration verified"
+
+      # ========================================
+      # 6. AZURE OIDC AUTHENTICATION
+      # ========================================
+
       - name: Azure Login
         uses: azure/login@v2
         with:
@@ -90,13 +149,42 @@ jobs:
           tenant-id: ${{ vars.AZURE_TENANT_ID }}
           subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
 
+      # ========================================
+      # 7. VERIFY AZURE SUBSCRIPTION
+      # ========================================
+
+      - name: Verify Azure subscription
+        shell: bash
+        env:
+          EXPECTED_SUBSCRIPTION: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+        run: |
+          set -euo pipefail
+
+          ACTUAL_SUBSCRIPTION=$(az account show --query id -o tsv)
+
+          if [ "$ACTUAL_SUBSCRIPTION" != "$EXPECTED_SUBSCRIPTION" ]; then
+            echo "::error::Azure subscription mismatch"
+            exit 1
+          fi
+
+          echo "Azure subscription verified"
+
+      # ========================================
+      # 8. SETUP TERRAFORM
+      # ========================================
+
       - name: Setup Terraform
         uses: hashicorp/setup-terraform@v3
         with:
           terraform_version: ${{ inputs.terraform_version }}
           terraform_wrapper: false
 
+      # ========================================
+      # 9. INITIALIZE REMOTE BACKEND
+      # ========================================
+
       - name: Terraform Init
+        shell: bash
         working-directory: ${{ inputs.working_directory }}
         env:
           ARM_USE_OIDC: "true"
@@ -104,10 +192,37 @@ jobs:
           ARM_CLIENT_ID: ${{ vars.AZURE_APPLY_CLIENT_ID }}
           ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
           ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
-        run: terraform init -input=false -lockfile=readonly
+        run: |
+          set -euo pipefail
+
+          terraform init \
+            -input=false \
+            -lockfile=readonly
+
+      # ========================================
+      # 10. VERIFY DEPLOYMENT MODE
+      # ========================================
+
+      - name: Verify deployment mode
+        shell: bash
+        env:
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+
+          if [ "$DRY_RUN" = "true" ]; then
+            echo "Dry-run enabled: Terraform Apply will be skipped"
+          else
+            echo "Real Terraform Apply requested"
+          fi
+
+      # ========================================
+      # 11. TERRAFORM APPLY
+      # ========================================
 
       - name: Terraform Apply
         if: ${{ !inputs.dry_run }}
+        shell: bash
         working-directory: ${{ inputs.working_directory }}
         env:
           ARM_USE_OIDC: "true"
@@ -115,10 +230,20 @@ jobs:
           ARM_CLIENT_ID: ${{ vars.AZURE_APPLY_CLIENT_ID }}
           ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
           ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
-        run: terraform apply -input=false tfplan
+        run: |
+          set -euo pipefail
+
+          terraform apply \
+            -input=false \
+            tfplan
+
+      # ========================================
+      # 12. VERIFY DEPLOYMENT
+      # ========================================
 
       - name: Terraform Output
         if: ${{ !inputs.dry_run }}
+        shell: bash
         working-directory: ${{ inputs.working_directory }}
         env:
           ARM_USE_OIDC: "true"
