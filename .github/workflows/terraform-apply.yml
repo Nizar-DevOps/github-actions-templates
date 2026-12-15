@@ -3,33 +3,39 @@ name: Terraform Apply
 on:
   workflow_call:
     inputs:
-
       environment:
+        description: Target GitHub environment
         required: true
         type: string
 
       working_directory:
+        description: Terraform working directory
         required: true
         type: string
 
       terraform_version:
+        description: Terraform version
         required: true
         type: string
+
       dry_run:
-        description: "Verify reviewed plan without applying"
+        description: Verify reviewed plan without applying
         required: false
         type: boolean
         default: true
 
       plan_run_id:
+        description: Source PLAN_ONLY workflow run ID
         required: true
         type: string
 
       expected_commit:
+        description: Full Git commit SHA
         required: true
         type: string
 
       plan_artifact:
+        description: Saved Terraform plan artifact
         required: true
         type: string
 
@@ -39,10 +45,8 @@ permissions:
   actions: read
 
 jobs:
-
   terraform-apply:
     name: Terraform Apply DEV
-
     runs-on: ubuntu-latest
 
     environment:
@@ -55,6 +59,7 @@ jobs:
       # ========================================
 
       - name: Verify deployment request
+        shell: bash
         env:
           TARGET_ENV: ${{ inputs.environment }}
           PLAN_RUN_ID: ${{ inputs.plan_run_id }}
@@ -76,34 +81,94 @@ jobs:
       # ========================================
 
       - name: Verify source workflow run
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           PLAN_RUN_ID: ${{ inputs.plan_run_id }}
           EXPECTED_COMMIT: ${{ inputs.expected_commit }}
-
-        shell: bash
-
         run: |
           set -euo pipefail
 
-          RUN_JSON=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${PLAN_RUN_ID}")
+          RUN_JSON=$(gh api \
+            "repos/${GITHUB_REPOSITORY}/actions/runs/${PLAN_RUN_ID}")
 
           echo "Source workflow information:"
-          echo "$RUN_JSON" | jq '{id, name, event, conclusion, head_branch, head_sha, path}'
+
+          echo "$RUN_JSON" | jq '{
+            id,
+            name,
+            event,
+            status,
+            conclusion,
+            head_branch,
+            head_sha,
+            path
+          }'
 
           echo "$RUN_JSON" | jq -e \
             --arg sha "$EXPECTED_COMMIT" \
-            '.event == "workflow_dispatch"
-             and .conclusion == "success"
-             and .head_branch == "main"
-             and .head_sha == $sha
-             and (.path | endswith("terraform-deploy.yml"))' \
-            > /dev/null
+            '
+              .event == "workflow_dispatch"
+              and .status == "completed"
+              and .conclusion == "success"
+              and .head_branch == "main"
+              and .head_sha == $sha
+              and (
+                .path
+                | split("@")[0]
+                | endswith(".github/workflows/terraform-deploy.yml")
+              )
+            ' > /dev/null
 
           echo "Source workflow verified"
 
       # ========================================
-      # 3. CHECKOUT REVIEWED COMMIT
+      # 3. VERIFY SECURITY AND COST GATES
+      # ========================================
+
+      - name: Verify source security gates
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PLAN_RUN_ID: ${{ inputs.plan_run_id }}
+        run: |
+          set -euo pipefail
+
+          JOBS_JSON=$(gh api \
+            --paginate \
+            --slurp \
+            "repos/${GITHUB_REPOSITORY}/actions/runs/${PLAN_RUN_ID}/jobs?per_page=100")
+
+          echo "$JOBS_JSON" | jq -e '
+            [.[].jobs[]] as $jobs
+            |
+            (
+              any($jobs[];
+                (.name | contains("Terraform Validate"))
+                and .conclusion == "success"
+              )
+              and
+              any($jobs[];
+                (.name | contains("Checkov Security Scan"))
+                and .conclusion == "success"
+              )
+              and
+              any($jobs[];
+                (.name | contains("Terraform Plan"))
+                and .conclusion == "success"
+              )
+              and
+              any($jobs[];
+                (.name | contains("Infracost Cost Analysis"))
+                and .conclusion == "success"
+              )
+            )
+          ' > /dev/null
+
+          echo "Security, Plan and Infracost gates verified"
+
+      # ========================================
+      # 4. CHECKOUT REVIEWED COMMIT
       # ========================================
 
       - name: Checkout reviewed commit
@@ -113,7 +178,7 @@ jobs:
           persist-credentials: false
 
       # ========================================
-      # 4. DOWNLOAD REVIEWED PLAN
+      # 5. DOWNLOAD REVIEWED PLAN
       # ========================================
 
       - name: Download reviewed Terraform Plan
@@ -126,10 +191,11 @@ jobs:
           path: ${{ inputs.working_directory }}
 
       # ========================================
-      # 5. VERIFY PLAN INTEGRITY
+      # 6. VERIFY PLAN INTEGRITY
       # ========================================
 
       - name: Verify reviewed plan
+        shell: bash
         working-directory: ${{ inputs.working_directory }}
         env:
           TARGET_ENV: ${{ inputs.environment }}
@@ -144,19 +210,41 @@ jobs:
           test -f plan-commit.txt
           test -f plan-environment.txt
           test -f plan-run-id.txt
+          test -f plan-action.txt
           test -f plan-terraform-version.txt
+          test -f plan-created-at.txt
 
           sha256sum --check tfplan.sha256
 
           test "$(cat plan-commit.txt)" = "$EXPECTED_COMMIT"
           test "$(cat plan-environment.txt)" = "$TARGET_ENV"
           test "$(cat plan-run-id.txt)" = "$EXPECTED_RUN_ID"
+          test "$(cat plan-action.txt)" = "PLAN_ONLY"
           test "$(cat plan-terraform-version.txt)" = "$EXPECTED_TF_VERSION"
 
           echo "Reviewed Terraform plan verified"
 
       # ========================================
-      # 6. AZURE OIDC AUTHENTICATION
+      # 7. VERIFY AZURE CONFIGURATION
+      # ========================================
+
+      - name: Verify Azure configuration
+        shell: bash
+        env:
+          CLIENT_ID: ${{ vars.AZURE_APPLY_CLIENT_ID }}
+          TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+          SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+        run: |
+          set -euo pipefail
+
+          test -n "$CLIENT_ID"
+          test -n "$TENANT_ID"
+          test -n "$SUBSCRIPTION_ID"
+
+          echo "Azure DEV configuration verified"
+
+      # ========================================
+      # 8. AZURE OIDC AUTHENTICATION
       # ========================================
 
       - name: Azure Login
@@ -167,7 +255,7 @@ jobs:
           subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
 
       # ========================================
-      # 7. SETUP TERRAFORM
+      # 9. SETUP TERRAFORM
       # ========================================
 
       - name: Setup Terraform
@@ -177,10 +265,11 @@ jobs:
           terraform_wrapper: false
 
       # ========================================
-      # 8. INITIALIZE REMOTE BACKEND
+      # 10. INITIALIZE REMOTE BACKEND
       # ========================================
 
       - name: Terraform Init
+        shell: bash
         working-directory: ${{ inputs.working_directory }}
         env:
           ARM_USE_OIDC: "true"
@@ -189,44 +278,66 @@ jobs:
           ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
           ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
         run: |
+          set -euo pipefail
+
           terraform init \
             -input=false \
             -lockfile=readonly
 
       # ========================================
-      # 9. TERRAFORM APPLY
+      # 11. DRY-RUN VERIFICATION
       # ========================================
 
+      - name: Verify dry-run mode
+        shell: bash
+        env:
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+
+          if [ "$DRY_RUN" != "true" ]; then
+            echo "::error::Real Terraform Apply is disabled"
+            exit 1
+          fi
+
+          echo "Dry-run verification successful"
+          echo "No Azure infrastructure will be modified"
+
+      # ========================================
+      # 12. TERRAFORM APPLY
+      # ========================================
+
+      # SAFETY:
+      # Real Terraform Apply is intentionally disabled.
+      # Enable only after approval controls are verified.
+
       - name: Terraform Apply
-        if: ${{ !inputs.dry_run }}
-
+        if: ${{ false }}
+        shell: bash
         working-directory: ${{ inputs.working_directory }}
-
         env:
           ARM_USE_OIDC: "true"
           ARM_USE_AZUREAD: "true"
           ARM_CLIENT_ID: ${{ vars.AZURE_APPLY_CLIENT_ID }}
           ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
           ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
-
         run: |
           terraform apply \
             -input=false \
             tfplan
+
       # ========================================
-      # 10. VERIFY DEPLOYMENT
+      # 13. TERRAFORM OUTPUT
       # ========================================
 
       - name: Terraform Output
-        if: ${{ !inputs.dry_run }}
-
+        if: ${{ false }}
+        shell: bash
         working-directory: ${{ inputs.working_directory }}
-
         env:
           ARM_USE_OIDC: "true"
           ARM_USE_AZUREAD: "true"
           ARM_CLIENT_ID: ${{ vars.AZURE_APPLY_CLIENT_ID }}
           ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
           ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
-
         run: terraform output
