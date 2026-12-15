@@ -7,6 +7,21 @@ on:
         required: true
         type: string
 
+      save_plan:
+        required: false
+        type: boolean
+        default: false
+
+      plan_artifact:
+        required: false
+        type: string
+        default: terraform-plan
+
+      environment:
+        required: false
+        type: string
+        default: DEV
+
       terraform_version:
         required: false
         type: string
@@ -34,9 +49,12 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout application repository
+
+      # 1. Checkout application repository
+      - name: Checkout repository
         uses: actions/checkout@v4
 
+      # 2. Azure OIDC authentication
       - name: Azure Login
         uses: azure/login@v2
         with:
@@ -44,27 +62,11 @@ jobs:
           tenant-id: ${{ inputs.azure_tenant_id }}
           subscription-id: ${{ inputs.azure_subscription_id }}
 
+      # 3. Install Terraform
       - name: Setup Terraform
         uses: hashicorp/setup-terraform@v3
         with:
           terraform_version: ${{ inputs.terraform_version }}
+          terraform_wrapper: false
 
-      - name: Terraform Init
-        working-directory: ${{ inputs.working_directory }}
-        env:
-          ARM_USE_OIDC: "true"
-          ARM_USE_AZUREAD: "true"
-          ARM_CLIENT_ID: ${{ inputs.azure_client_id }}
-          ARM_TENANT_ID: ${{ inputs.azure_tenant_id }}
-          ARM_SUBSCRIPTION_ID: ${{ inputs.azure_subscription_id }}
-        run: terraform init -input=false
-
-      - name: Terraform Plan
-        working-directory: ${{ inputs.working_directory }}
-        env:
-          ARM_USE_OIDC: "true"
-          ARM_USE_AZUREAD: "true"
-          ARM_CLIENT_ID: ${{ inputs.azure_client_id }}
-          ARM_TENANT_ID: ${{ inputs.azure_tenant_id }}
-          ARM_SUBSCRIPTION_ID: ${{ inputs.azure_subscription_id }}
-        run: terraform plan -input=false -no-color
+      # 4
