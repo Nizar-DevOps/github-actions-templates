@@ -4,8 +4,21 @@ on:
   workflow_call:
     inputs:
       working_directory:
+        description: "Terraform directory to analyze"
         required: true
         type: string
+
+      currency:
+        description: "Currency for cost estimation"
+        required: false
+        type: string
+        default: "EUR"
+
+      infracost_version:
+        description: "Infracost CLI version"
+        required: false
+        type: string
+        default: "latest"
 
     secrets:
       INFRACOST_API_KEY:
@@ -20,30 +33,170 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout repository
+
+      # ========================================
+      # 1. CHECKOUT REPOSITORY
+      # ========================================
+
+      - name: Checkout application repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # ========================================
+      # 2. VERIFY TERRAFORM DIRECTORY
+      # ========================================
+
+      - name: Verify Terraform directory
+        shell: bash
+        env:
+          WORKING_DIRECTORY: ${{ inputs.working_directory }}
+        run: |
+          set -euo pipefail
+
+          if [ ! -d "$WORKING_DIRECTORY" ]; then
+            echo "::error::Terraform directory not found"
+            exit 1
+          fi
+
+          echo "Terraform directory verified"
+
+      # ========================================
+      # 3. VERIFY INFRACOST API KEY
+      # ========================================
+
+      - name: Verify Infracost API key
+        shell: bash
+        env:
+          INFRACOST_API_KEY: ${{ secrets.INFRACOST_API_KEY }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "$INFRACOST_API_KEY" ]; then
+            echo "::error::INFRACOST_API_KEY is missing"
+            exit 1
+          fi
+
+          echo "Infracost API key is available"
+
+      # ========================================
+      # 4. SETUP INFRACOST
+      # ========================================
 
       - name: Setup Infracost
         uses: infracost/actions/setup@v3
         with:
           api-key: ${{ secrets.INFRACOST_API_KEY }}
 
-      - name: Verify API key availability
-        env:
-          INFRACOST_API_KEY: ${{ secrets.INFRACOST_API_KEY }}
+      # ========================================
+      # 5. VERIFY INFRACOST INSTALLATION
+      # ========================================
+
+      - name: Verify Infracost version
+        shell: bash
         run: |
-          if [ -z "$INFRACOST_API_KEY" ]; then
-            echo "::error::INFRACOST_API_KEY is missing"
-            exit 1
-          fi
-          echo "Infracost API key is available"
+          set -euo pipefail
+
+          infracost --version
+
+          echo "Infracost installed successfully"
+
+      # ========================================
+      # 6. VALIDATE CURRENCY
+      # ========================================
+
+      - name: Validate currency
+        shell: bash
+        env:
+          INFRACOST_CURRENCY: ${{ inputs.currency }}
+        run: |
+          set -euo pipefail
+
+          case "$INFRACOST_CURRENCY" in
+            EUR|USD|GBP)
+              echo "Currency: $INFRACOST_CURRENCY"
+              ;;
+            *)
+              echo "::error::Unsupported currency"
+              exit 1
+              ;;
+          esac
+
+      # ========================================
+      # 7. ESTIMATE INFRASTRUCTURE COST
+      # ========================================
 
       - name: Estimate infrastructure cost
+        id: infracost
+        shell: bash
         env:
           INFRACOST_API_KEY: ${{ secrets.INFRACOST_API_KEY }}
-          INFRACOST_CURRENCY: EUR
+          INFRACOST_CURRENCY: ${{ inputs.currency }}
+          WORKING_DIRECTORY: ${{ inputs.working_directory }}
         run: |
+          set -euo pipefail
+
+          mkdir -p infracost-results
+
           infracost breakdown \
-            --path "${{ inputs.working_directory }}" \
-            --format table \
+            --path "$WORKING_DIRECTORY" \
+            --format json \
+            --out-file infracost-results/report.json \
             --show-skipped
+
+          echo "Infracost analysis completed"
+
+      # ========================================
+      # 8. GENERATE COST SUMMARY
+      # ========================================
+
+      - name: Generate Infracost Summary
+        shell: bash
+        env:
+          INFRACOST_CURRENCY: ${{ inputs.currency }}
+          WORKING_DIRECTORY: ${{ inputs.working_directory }}
+        run: |
+          set -euo pipefail
+
+          REPORT="infracost-results/report.json"
+
+          if [ ! -s "$REPORT" ]; then
+            echo "::error::Infracost report is missing"
+            exit 1
+          fi
+
+          jq -e . "$REPORT" > /dev/null
+
+          TOTAL_MONTHLY_COST=$(jq -r '
+            .totalMonthlyCost // "0"
+          ' "$REPORT")
+
+          ESTIMATED_COST=$(jq -nr \
+            --arg value "$TOTAL_MONTHLY_COST" \
+            '$value | tonumber | . * 100 | round / 100')
+
+          {
+            echo "## Terraform Infracost Analysis"
+            echo ""
+            echo "| Parameter | Value |"
+            echo "|---|---|"
+            echo "| Terraform directory | $WORKING_DIRECTORY |"
+            echo "| Currency | $INFRACOST_CURRENCY |"
+            echo "| Estimated monthly cost | $ESTIMATED_COST |"
+            echo "| Commit | $GITHUB_SHA |"
+            echo ""
+            echo "Cost estimation completed successfully."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # ========================================
+      # 9. UPLOAD COST REPORT
+      # ========================================
+
+      - name: Upload Infracost Report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: terraform-infracost-report
+          path: infracost-results/report.json
+          retention-days: 7
+          if-no-files-found: ignore
