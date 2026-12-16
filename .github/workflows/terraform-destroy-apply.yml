@@ -1,0 +1,205 @@
+name: Terraform Destroy Apply
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        required: true
+        type: string
+
+      working_directory:
+        required: true
+        type: string
+
+      terraform_version:
+        required: true
+        type: string
+
+      plan_run_id:
+        required: true
+        type: string
+
+      expected_commit:
+        required: true
+        type: string
+
+      plan_artifact:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+  id-token: write
+
+jobs:
+  destroy-apply:
+    name: Verify DEV Destroy Plan
+    runs-on: ubuntu-latest
+
+    environment:
+      name: ${{ inputs.environment }}
+
+    steps:
+      - name: Verify deployment context
+        shell: bash
+        env:
+          TARGET_ENV: ${{ inputs.environment }}
+          PLAN_RUN_ID: ${{ inputs.plan_run_id }}
+          EXPECTED_COMMIT: ${{ inputs.expected_commit }}
+        run: |
+          set -euo pipefail
+
+          test "$GITHUB_EVENT_NAME" = "workflow_dispatch"
+          test "$GITHUB_REF" = "refs/heads/main"
+          test "$TARGET_ENV" = "DEV"
+
+          [[ "$PLAN_RUN_ID" =~ ^[0-9]+$ ]]
+          [[ "$EXPECTED_COMMIT" =~ ^[0-9a-f]{40}$ ]]
+
+      - name: Verify source workflow
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PLAN_RUN_ID: ${{ inputs.plan_run_id }}
+          EXPECTED_COMMIT: ${{ inputs.expected_commit }}
+        run: |
+          set -euo pipefail
+
+          gh api \
+            "repos/$GITHUB_REPOSITORY/actions/runs/$PLAN_RUN_ID" \
+            > source-run.json
+
+          jq -e \
+            --arg sha "$EXPECTED_COMMIT" \
+            '
+              .event == "workflow_dispatch"
+              and .status == "completed"
+              and .conclusion == "success"
+              and .head_branch == "main"
+              and .head_sha == $sha
+              and (
+                .path
+                | split("@")[0]
+                | endswith(".github/workflows/terraform-destroy.yml")
+              )
+            ' source-run.json > /dev/null
+
+          echo "Source PLAN_DESTROY run verified"
+
+      - name: Checkout reviewed commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.expected_commit }}
+          persist-credentials: false
+
+      - name: Download reviewed destroy plan
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.plan_artifact }}
+          run-id: ${{ inputs.plan_run_id }}
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          path: ${{ inputs.working_directory }}
+
+      - name: Verify destroy plan metadata
+        shell: bash
+        working-directory: ${{ inputs.working_directory }}
+        env:
+          TARGET_ENV: ${{ inputs.environment }}
+          EXPECTED_COMMIT: ${{ inputs.expected_commit }}
+          EXPECTED_RUN_ID: ${{ inputs.plan_run_id }}
+          EXPECTED_VERSION: ${{ inputs.terraform_version }}
+        run: |
+          set -euo pipefail
+
+          test -f destroy.tfplan
+          test -f destroy.tfplan.sha256
+          test -f destroy-commit.txt
+          test -f destroy-run-id.txt
+          test -f destroy-environment.txt
+          test -f destroy-action.txt
+          test -f destroy-terraform-version.txt
+
+          sha256sum --check destroy.tfplan.sha256
+
+          test "$(cat destroy-commit.txt)" = "$EXPECTED_COMMIT"
+          test "$(cat destroy-run-id.txt)" = "$EXPECTED_RUN_ID"
+          test "$(cat destroy-environment.txt)" = "$TARGET_ENV"
+          test "$(cat destroy-action.txt)" = "PLAN_DESTROY"
+          test "$(cat destroy-terraform-version.txt)" = "$EXPECTED_VERSION"
+
+          echo "Destroy plan integrity verified"
+
+      - name: Verify Azure configuration
+        shell: bash
+        env:
+          CLIENT_ID: ${{ vars.AZURE_APPLY_CLIENT_ID }}
+          TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+          SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+        run: |
+          set -euo pipefail
+
+          test -n "$CLIENT_ID"
+          test -n "$TENANT_ID"
+          test -n "$SUBSCRIPTION_ID"
+
+      - name: Azure Login
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_APPLY_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ inputs.terraform_version }}
+          terraform_wrapper: false
+
+      - name: Terraform Init
+        working-directory: ${{ inputs.working_directory }}
+        shell: bash
+        env:
+          ARM_USE_OIDC: "true"
+          ARM_USE_AZUREAD: "true"
+          ARM_CLIENT_ID: ${{ vars.AZURE_APPLY_CLIENT_ID }}
+          ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+          ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+        run: |
+          terraform init \
+            -input=false \
+            -lockfile=readonly
+
+      - name: Verify destroy plan resources
+        working-directory: ${{ inputs.working_directory }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          terraform show -json destroy.tfplan |
+            jq -e '
+              [
+                .resource_changes[]?
+                | select(.change.actions == ["delete"])
+                | .address
+              ] | sort ==
+              ([
+                "module.app_service.azurerm_linux_web_app.main",
+                "module.app_service.azurerm_service_plan.main"
+              ] | sort)
+            ' > /dev/null
+
+          echo "Destroy resource allowlist verified"
+
+      - name: Confirm dry-run protection
+        shell: bash
+        run: |
+          echo "Destroy verification completed"
+          echo "Actual Terraform destruction is disabled"
+
+      - name: Terraform Destroy Apply
+        if: ${{ false }}
+        working-directory: ${{ inputs.working_directory }}
+        shell: bash
+        run: terraform apply -input=false destroy.tfplan
