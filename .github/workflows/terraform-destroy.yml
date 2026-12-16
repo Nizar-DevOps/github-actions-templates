@@ -1,0 +1,116 @@
+name: Terraform Destroy
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        required: true
+        type: string
+
+      working_directory:
+        required: true
+        type: string
+
+      terraform_version:
+        required: false
+        type: string
+        default: "1.14.0"
+
+      azure_client_id:
+        required: true
+        type: string
+
+      azure_tenant_id:
+        required: true
+        type: string
+
+      azure_subscription_id:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  terraform-destroy-plan:
+    name: Terraform Destroy Plan
+    runs-on: ubuntu-latest
+
+    steps:
+
+      # 1. Validate environment
+      - name: Verify request
+        shell: bash
+        env:
+          TARGET_ENV: ${{ inputs.environment }}
+        run: |
+          set -euo pipefail
+
+          test "$GITHUB_EVENT_NAME" = "workflow_dispatch"
+          test "$GITHUB_REF" = "refs/heads/main"
+          test "$TARGET_ENV" = "DEV"
+
+          echo "DEV destroy planning authorized"
+
+      # 2. Checkout
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # 3. Azure OIDC
+      - name: Azure Login
+        uses: azure/login@v2
+        with:
+          client-id: ${{ inputs.azure_client_id }}
+          tenant-id: ${{ inputs.azure_tenant_id }}
+          subscription-id: ${{ inputs.azure_subscription_id }}
+
+      # 4. Terraform installation
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ inputs.terraform_version }}
+          terraform_wrapper: false
+
+      # 5. Terraform Init
+      - name: Terraform Init
+        working-directory: ${{ inputs.working_directory }}
+        env:
+          ARM_USE_OIDC: "true"
+          ARM_USE_AZUREAD: "true"
+          ARM_CLIENT_ID: ${{ inputs.azure_client_id }}
+          ARM_TENANT_ID: ${{ inputs.azure_tenant_id }}
+          ARM_SUBSCRIPTION_ID: ${{ inputs.azure_subscription_id }}
+        run: |
+          terraform init \
+            -input=false \
+            -lockfile=readonly
+
+      # 6. Terraform Destroy Plan
+      - name: Terraform Plan Destroy
+        working-directory: ${{ inputs.working_directory }}
+        env:
+          ARM_USE_OIDC: "true"
+          ARM_USE_AZUREAD: "true"
+          ARM_CLIENT_ID: ${{ inputs.azure_client_id }}
+          ARM_TENANT_ID: ${{ inputs.azure_tenant_id }}
+          ARM_SUBSCRIPTION_ID: ${{ inputs.azure_subscription_id }}
+        run: |
+          terraform plan \
+            -destroy \
+            -input=false \
+            -out=destroy.tfplan
+
+      # 7. Generate summary
+      - name: Generate Destroy Summary
+        working-directory: ${{ inputs.working_directory }}
+        run: |
+          {
+            echo "## Terraform Destroy Plan"
+            echo ""
+            echo "Environment: DEV"
+            echo ""
+            echo "Destroy planning completed."
+            echo ""
+            echo "No Azure resources have been deleted."
+          } >> "$GITHUB_STEP_SUMMARY"
