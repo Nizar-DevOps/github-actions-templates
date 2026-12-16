@@ -4,29 +4,36 @@ on:
   workflow_call:
     inputs:
       working_directory:
+        description: "Terraform root directory"
         required: true
         type: string
 
       save_plan:
+        description: "Save Terraform execution plan"
         required: false
         type: boolean
         default: false
 
       plan_artifact:
+        description: "Terraform plan artifact name"
         required: false
         type: string
-        default: terraform-plan
+        default: "terraform-plan"
 
       environment:
+        description: "Target environment"
         required: false
         type: string
-        default: DEV
+        default: "DEV"
+
       deployment_action:
-        description: "Deployment action that generated the plan"
+        description: "Action generating the Terraform plan"
         required: false
         type: string
         default: "PLAN_ONLY"
+
       terraform_version:
+        description: "Terraform version"
         required: false
         type: string
         default: "1.14.0"
@@ -55,14 +62,67 @@ jobs:
     steps:
 
       # ========================================
-      # 1. CHECKOUT
+      # 1. VALIDATE REQUEST
+      # ========================================
+
+      - name: Validate Plan Request
+        shell: bash
+        env:
+          TARGET_ENV: ${{ inputs.environment }}
+          DEPLOYMENT_ACTION: ${{ inputs.deployment_action }}
+          WORKING_DIRECTORY: ${{ inputs.working_directory }}
+          SAVE_PLAN: ${{ inputs.save_plan }}
+        run: |
+          set -euo pipefail
+
+          if [ "$TARGET_ENV" != "DEV" ]; then
+            echo "::error::Only DEV is currently configured"
+            exit 1
+          fi
+
+          if [ "$DEPLOYMENT_ACTION" != "PLAN_ONLY" ]; then
+            echo "::error::Unsupported deployment action"
+            exit 1
+          fi
+
+          if [ "$WORKING_DIRECTORY" != "terraform" ]; then
+            echo "::error::Unexpected Terraform directory"
+            exit 1
+          fi
+
+          echo "Environment: $TARGET_ENV"
+          echo "Deployment action: $DEPLOYMENT_ACTION"
+          echo "Save plan: $SAVE_PLAN"
+
+      # ========================================
+      # 2. CHECKOUT REPOSITORY
       # ========================================
 
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       # ========================================
-      # 2. AZURE OIDC AUTHENTICATION
+      # 3. VERIFY TERRAFORM DIRECTORY
+      # ========================================
+
+      - name: Verify Terraform directory
+        shell: bash
+        env:
+          WORKING_DIRECTORY: ${{ inputs.working_directory }}
+        run: |
+          set -euo pipefail
+
+          if [ ! -d "$WORKING_DIRECTORY" ]; then
+            echo "::error::Terraform directory not found"
+            exit 1
+          fi
+
+          echo "Terraform directory verified"
+
+      # ========================================
+      # 4. AZURE OIDC AUTHENTICATION
       # ========================================
 
       - name: Azure Login
@@ -73,7 +133,29 @@ jobs:
           subscription-id: ${{ inputs.azure_subscription_id }}
 
       # ========================================
-      # 3. SETUP TERRAFORM
+      # 5. VERIFY AZURE SUBSCRIPTION
+      # ========================================
+
+      - name: Verify Azure subscription
+        shell: bash
+        env:
+          EXPECTED_SUBSCRIPTION: ${{ inputs.azure_subscription_id }}
+        run: |
+          set -euo pipefail
+
+          ACTUAL_SUBSCRIPTION=$(az account show \
+            --query id \
+            --output tsv)
+
+          if [ "$ACTUAL_SUBSCRIPTION" != "$EXPECTED_SUBSCRIPTION" ]; then
+            echo "::error::Azure subscription mismatch"
+            exit 1
+          fi
+
+          echo "Azure subscription verified"
+
+      # ========================================
+      # 6. SETUP TERRAFORM
       # ========================================
 
       - name: Setup Terraform
@@ -83,10 +165,11 @@ jobs:
           terraform_wrapper: false
 
       # ========================================
-      # 4. TERRAFORM INIT
+      # 7. TERRAFORM INIT
       # ========================================
 
       - name: Terraform Init
+        shell: bash
         working-directory: ${{ inputs.working_directory }}
         env:
           ARM_USE_OIDC: "true"
@@ -94,35 +177,20 @@ jobs:
           ARM_CLIENT_ID: ${{ inputs.azure_client_id }}
           ARM_TENANT_ID: ${{ inputs.azure_tenant_id }}
           ARM_SUBSCRIPTION_ID: ${{ inputs.azure_subscription_id }}
-        run: terraform init -input=false -lockfile=readonly
-# ========================================
-      # 5. VALIDATE REQUEST
-      # ========================================
-
-      - name: Validate Plan Request
-        if: inputs.save_plan
-        env:
-          TARGET_ENV: ${{ inputs.environment }}
-          DEPLOYMENT_ACTION: ${{ inputs.deployment_action }}
         run: |
           set -euo pipefail
 
-          if [ "$TARGET_ENV" != "DEV" ]; then
-            echo "::error::Only DEV is currently supported"
-            exit 1
-          fi
-
-          if [ "$DEPLOYMENT_ACTION" != "PLAN_ONLY" ]; then
-            echo "::error::Only PLAN_ONLY can generate saved plans"
-            exit 1
-          fi
-
-          echo "Plan request validated"
+          terraform init \
+            -input=false \
+            -lockfile=readonly
 
       # ========================================
-      # 5. TERRAFORM PLAN
+      # 8. TERRAFORM PLAN
       # ========================================
+
       - name: Terraform Plan
+        id: plan
+        shell: bash
         working-directory: ${{ inputs.working_directory }}
         env:
           ARM_USE_OIDC: "true"
@@ -135,31 +203,42 @@ jobs:
           set -euo pipefail
 
           if [ "$SAVE_PLAN" = "true" ]; then
-            terraform plan -input=false -out=tfplan
+
+            terraform plan \
+              -input=false \
+              -lock-timeout=5m \
+              -out=tfplan \
+              -no-color
+
+            echo "plan_saved=true" >> "$GITHUB_OUTPUT"
+
           else
-            terraform plan -input=false -no-color
+
+            terraform plan \
+              -input=false \
+              -lock-timeout=5m \
+              -no-color
+
+            echo "plan_saved=false" >> "$GITHUB_OUTPUT"
+
           fi
 
+          echo "Terraform Plan completed successfully"
+
       # ========================================
-      # 6. GENERATE PLAN METADATA
+      # 9. GENERATE PLAN METADATA
       # ========================================
+
       - name: Prepare Plan Artifact
         if: inputs.save_plan
+        shell: bash
         working-directory: ${{ inputs.working_directory }}
         env:
           TARGET_ENV: ${{ inputs.environment }}
           DEPLOYMENT_ACTION: ${{ inputs.deployment_action }}
-
         run: |
           set -euo pipefail
 
-          # Validate deployment action
-          if [ "$DEPLOYMENT_ACTION" != "PLAN_ONLY" ]; then
-            echo "::error::Only PLAN_ONLY can generate a reviewed plan"
-            exit 1
-          fi
-
-          # Verify saved plan exists
           test -f tfplan
 
           # Generate checksum
@@ -172,18 +251,55 @@ jobs:
           echo "$DEPLOYMENT_ACTION" > plan-action.txt
 
           terraform version -json |
-            jq -r '.terraform_version' > plan-terraform-version.txt
+            jq -r '.terraform_version' \
+            > plan-terraform-version.txt
 
-          date -u +"%Y-%m-%dT%H:%M:%SZ" > plan-created-at.txt
+          date -u +"%Y-%m-%dT%H:%M:%SZ" \
+            > plan-created-at.txt
 
           echo "Terraform plan metadata generated"
+
       # ========================================
-      # 7. UPLOAD PLAN ARTIFACT
+      # 10. GENERATE PLAN SUMMARY
       # ========================================
+
+      - name: Generate Terraform Plan Summary
+        if: success()
+        shell: bash
+        env:
+          TARGET_ENV: ${{ inputs.environment }}
+          TERRAFORM_VERSION: ${{ inputs.terraform_version }}
+          SAVE_PLAN: ${{ inputs.save_plan }}
+          PLAN_ARTIFACT: ${{ inputs.plan_artifact }}
+        run: |
+          set -euo pipefail
+
+          {
+            echo "## Terraform Plan"
+            echo ""
+            echo "| Parameter | Value |"
+            echo "|---|---|"
+            echo "| Environment | $TARGET_ENV |"
+            echo "| Terraform version | $TERRAFORM_VERSION |"
+            echo "| Working directory | terraform |"
+            echo "| Save plan | $SAVE_PLAN |"
+            echo "| Commit | $GITHUB_SHA |"
+
+            if [ "$SAVE_PLAN" = "true" ]; then
+              echo "| Artifact | $PLAN_ARTIFACT |"
+            fi
+
+            echo ""
+            echo "Terraform Plan completed successfully."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # ========================================
+      # 11. UPLOAD SAVED PLAN
+      # ========================================
+
       - name: Upload Terraform Plan
         if: inputs.save_plan
         uses: actions/upload-artifact@v4
-
         with:
           name: ${{ inputs.plan_artifact }}
 
