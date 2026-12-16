@@ -20,7 +20,7 @@ on:
         type: string
 
       drift_mode:
-        description: "normal or refresh-only"
+        description: "Drift detection mode: normal or refresh-only"
         required: false
         type: string
         default: "normal"
@@ -54,6 +54,8 @@ jobs:
 
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       # ========================================
       # 2. VALIDATE INPUTS
@@ -87,6 +89,8 @@ jobs:
               ;;
           esac
 
+          echo "Drift configuration validated"
+
       # ========================================
       # 3. AZURE OIDC AUTHENTICATION
       # ========================================
@@ -99,7 +103,27 @@ jobs:
           subscription-id: ${{ inputs.azure_subscription_id }}
 
       # ========================================
-      # 4. SETUP TERRAFORM
+      # 4. VERIFY AZURE SUBSCRIPTION
+      # ========================================
+
+      - name: Verify Azure subscription
+        shell: bash
+        env:
+          EXPECTED_SUBSCRIPTION: ${{ inputs.azure_subscription_id }}
+        run: |
+          set -euo pipefail
+
+          ACTUAL_SUBSCRIPTION=$(az account show --query id -o tsv)
+
+          if [ "$ACTUAL_SUBSCRIPTION" != "$EXPECTED_SUBSCRIPTION" ]; then
+            echo "::error::Azure subscription mismatch"
+            exit 1
+          fi
+
+          echo "Azure subscription verified"
+
+      # ========================================
+      # 5. SETUP TERRAFORM
       # ========================================
 
       - name: Setup Terraform
@@ -109,10 +133,11 @@ jobs:
           terraform_wrapper: false
 
       # ========================================
-      # 5. TERRAFORM INIT
+      # 6. TERRAFORM INIT
       # ========================================
 
       - name: Terraform Init
+        shell: bash
         working-directory: ${{ inputs.working_directory }}
         env:
           ARM_USE_OIDC: "true"
@@ -127,8 +152,8 @@ jobs:
             -input=false \
             -lockfile=readonly
 
-            # ========================================
-      # 6. DETECT INFRASTRUCTURE DRIFT
+      # ========================================
+      # 7. DETECT INFRASTRUCTURE DRIFT
       # ========================================
 
       - name: Detect infrastructure drift
@@ -151,6 +176,8 @@ jobs:
           echo "Mode: $DRIFT_MODE"
 
           # Temporarily disable exit-on-error
+          # Terraform returns 2 when changes are detected.
+
           set +e
 
           case "$DRIFT_MODE" in
@@ -211,17 +238,21 @@ jobs:
           esac
 
           exit 0
+
       # ========================================
-      # 7. GENERATE DRIFT SUMMARY
+      # 8. GENERATE DRIFT SUMMARY
       # ========================================
 
       - name: Generate drift summary
         if: always()
         shell: bash
+
         env:
           TARGET_ENV: ${{ inputs.environment }}
           DRIFT_MODE: ${{ inputs.drift_mode }}
           DRIFT_EXIT_CODE: ${{ steps.drift.outputs.exit_code }}
+          TERRAFORM_VERSION: ${{ inputs.terraform_version }}
+
         run: |
           {
             echo "## Terraform Drift Detection"
@@ -230,14 +261,19 @@ jobs:
             echo "|---|---|"
             echo "| Environment | $TARGET_ENV |"
             echo "| Mode | $DRIFT_MODE |"
+            echo "| Terraform version | $TERRAFORM_VERSION |"
+            echo "| Commit | $GITHUB_SHA |"
 
             case "$DRIFT_EXIT_CODE" in
+
               0)
                 echo "| Status | No drift detected |"
                 ;;
+
               2)
                 echo "| Status | Infrastructure drift detected |"
                 ;;
+
               *)
                 echo "| Status | Drift detection failed |"
                 ;;
@@ -246,12 +282,13 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       # ========================================
-      # 8. UPLOAD DRIFT REPORT
+      # 9. UPLOAD DRIFT REPORT
       # ========================================
 
       - name: Upload drift report
         if: always()
         uses: actions/upload-artifact@v4
+
         with:
           name: terraform-drift-${{ inputs.environment }}-${{ inputs.drift_mode }}
           path: ${{ inputs.working_directory }}/drift-report.txt
