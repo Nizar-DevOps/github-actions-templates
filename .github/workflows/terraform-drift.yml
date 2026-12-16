@@ -127,9 +127,10 @@ jobs:
             -input=false \
             -lockfile=readonly
 
-      # ========================================
+            # ========================================
       # 6. DETECT INFRASTRUCTURE DRIFT
       # ========================================
+
       - name: Detect infrastructure drift
         id: drift
         shell: bash
@@ -144,18 +145,23 @@ jobs:
           DRIFT_MODE: ${{ inputs.drift_mode }}
 
         run: |
-          set -uo pipefail
+          set -euo pipefail
 
           echo "Running Terraform drift detection"
           echo "Mode: $DRIFT_MODE"
 
+          # Temporarily disable exit-on-error
+          set +e
+
           case "$DRIFT_MODE" in
+
             normal)
               terraform plan \
                 -detailed-exitcode \
                 -input=false \
                 -no-color \
                 > drift-report.txt 2>&1
+
               EXIT_CODE=$?
               ;;
 
@@ -166,6 +172,7 @@ jobs:
                 -input=false \
                 -no-color \
                 > drift-report.txt 2>&1
+
               EXIT_CODE=$?
               ;;
 
@@ -175,18 +182,33 @@ jobs:
               ;;
           esac
 
+          # Restore strict error handling
+          set -e
+
           echo "exit_code=$EXIT_CODE" >> "$GITHUB_OUTPUT"
 
-          if [ "$EXIT_CODE" -eq 0 ]; then
-            echo "No infrastructure drift detected"
+          echo "Terraform exit code: $EXIT_CODE"
 
-          elif [ "$EXIT_CODE" -eq 2 ]; then
-            echo "::warning::Infrastructure drift detected"
+          case "$EXIT_CODE" in
 
-          else
-            echo "::error::Terraform drift detection failed"
-            exit 1
-          fi
+            0)
+              echo "No infrastructure drift detected"
+              ;;
+
+            2)
+              echo "::warning::Infrastructure drift detected"
+              ;;
+
+            1)
+              echo "::error::Terraform execution failed"
+              exit 1
+              ;;
+
+            *)
+              echo "::error::Unexpected Terraform exit code: $EXIT_CODE"
+              exit 1
+              ;;
+          esac
 
           exit 0
       # ========================================
