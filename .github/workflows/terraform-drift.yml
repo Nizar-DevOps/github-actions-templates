@@ -130,11 +130,11 @@ jobs:
       # ========================================
       # 6. DETECT INFRASTRUCTURE DRIFT
       # ========================================
-
       - name: Detect infrastructure drift
         id: drift
         shell: bash
         working-directory: ${{ inputs.working_directory }}
+
         env:
           ARM_USE_OIDC: "true"
           ARM_USE_AZUREAD: "true"
@@ -142,6 +142,7 @@ jobs:
           ARM_TENANT_ID: ${{ inputs.azure_tenant_id }}
           ARM_SUBSCRIPTION_ID: ${{ inputs.azure_subscription_id }}
           DRIFT_MODE: ${{ inputs.drift_mode }}
+
         run: |
           set -uo pipefail
 
@@ -155,7 +156,6 @@ jobs:
                 -input=false \
                 -no-color \
                 > drift-report.txt 2>&1
-
               EXIT_CODE=$?
               ;;
 
@@ -166,28 +166,29 @@ jobs:
                 -input=false \
                 -no-color \
                 > drift-report.txt 2>&1
-
               EXIT_CODE=$?
+              ;;
+
+            *)
+              echo "::error::Invalid drift mode"
+              exit 1
               ;;
           esac
 
           echo "exit_code=$EXIT_CODE" >> "$GITHUB_OUTPUT"
 
-          case "$EXIT_CODE" in
-            0)
-              echo "No infrastructure drift detected"
-              ;;
+          if [ "$EXIT_CODE" -eq 0 ]; then
+            echo "No infrastructure drift detected"
 
-            2)
-              echo "::warning::Infrastructure drift detected"
-              ;;
+          elif [ "$EXIT_CODE" -eq 2 ]; then
+            echo "::warning::Infrastructure drift detected"
 
-            *)
-              echo "::error::Terraform drift detection failed"
-              exit 1
-              ;;
-          esac
+          else
+            echo "::error::Terraform drift detection failed"
+            exit 1
+          fi
 
+          exit 0
       # ========================================
       # 7. GENERATE DRIFT SUMMARY
       # ========================================
