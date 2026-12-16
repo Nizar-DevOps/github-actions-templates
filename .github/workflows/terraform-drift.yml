@@ -1,0 +1,132 @@
+name: Terraform Drift Detection
+
+on:
+  workflow_call:
+    inputs:
+      working_directory:
+        required: true
+        type: string
+
+      terraform_version:
+        required: false
+        type: string
+        default: "1.14.0"
+
+      environment:
+        required: true
+        type: string
+
+      azure_client_id:
+        required: true
+        type: string
+
+      azure_tenant_id:
+        required: true
+        type: string
+
+      azure_subscription_id:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  drift:
+    name: Terraform Drift Detection
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Azure Login
+        uses: azure/login@v2
+        with:
+          client-id: ${{ inputs.azure_client_id }}
+          tenant-id: ${{ inputs.azure_tenant_id }}
+          subscription-id: ${{ inputs.azure_subscription_id }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ inputs.terraform_version }}
+          terraform_wrapper: false
+
+      - name: Terraform Init
+        working-directory: ${{ inputs.working_directory }}
+        env:
+          ARM_USE_OIDC: "true"
+          ARM_USE_AZUREAD: "true"
+          ARM_CLIENT_ID: ${{ inputs.azure_client_id }}
+          ARM_TENANT_ID: ${{ inputs.azure_tenant_id }}
+          ARM_SUBSCRIPTION_ID: ${{ inputs.azure_subscription_id }}
+        run: terraform init -input=false -lockfile=readonly
+
+      - name: Detect infrastructure drift
+        id: drift
+        working-directory: ${{ inputs.working_directory }}
+        env:
+          ARM_USE_OIDC: "true"
+          ARM_USE_AZUREAD: "true"
+          ARM_CLIENT_ID: ${{ inputs.azure_client_id }}
+          ARM_TENANT_ID: ${{ inputs.azure_tenant_id }}
+          ARM_SUBSCRIPTION_ID: ${{ inputs.azure_subscription_id }}
+        run: |
+          set +e
+
+          terraform plan \
+            -refresh-only \
+            -detailed-exitcode \
+            -input=false \
+            -no-color > drift-report.txt 2>&1
+
+          EXIT_CODE=$?
+
+          cat drift-report.txt
+
+          echo "exit_code=$EXIT_CODE" >> "$GITHUB_OUTPUT"
+
+          if [ "$EXIT_CODE" -eq 0 ]; then
+            echo "No infrastructure drift detected"
+          elif [ "$EXIT_CODE" -eq 2 ]; then
+            echo "::warning::Infrastructure drift detected"
+          else
+            echo "::error::Terraform drift detection failed"
+            exit 1
+          fi
+
+      - name: Generate drift summary
+        if: always()
+        env:
+          TARGET_ENV: ${{ inputs.environment }}
+          DRIFT_EXIT_CODE: ${{ steps.drift.outputs.exit_code }}
+        run: |
+          {
+            echo "## Terraform Drift Detection"
+            echo ""
+            echo "Environment: $TARGET_ENV"
+            echo ""
+
+            case "$DRIFT_EXIT_CODE" in
+              0)
+                echo "Status: No drift detected"
+                ;;
+              2)
+                echo "Status: Infrastructure drift detected"
+                ;;
+              *)
+                echo "Status: Drift detection failed"
+                ;;
+            esac
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload drift report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: terraform-drift-${{ inputs.environment }}
+          path: ${{ inputs.working_directory }}/drift-report.txt
+          retention-days: 7
+          if-no-files-found: ignore
