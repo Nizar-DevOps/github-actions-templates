@@ -4,12 +4,12 @@ on:
   workflow_call:
     inputs:
       working_directory:
-        description: Terraform root directory
+        description: "Terraform root directory"
         required: true
         type: string
 
       terraform_version:
-        description: Terraform version
+        description: "Terraform version"
         required: false
         type: string
         default: "1.14.0"
@@ -23,22 +23,107 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
+
+      # ========================================
+      # 1. CHECKOUT REPOSITORY
+      # ========================================
+
       - name: Checkout application repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # ========================================
+      # 2. SETUP TERRAFORM
+      # ========================================
 
       - name: Setup Terraform
         uses: hashicorp/setup-terraform@v3
         with:
           terraform_version: ${{ inputs.terraform_version }}
+          terraform_wrapper: false
+
+      # ========================================
+      # 3. VERIFY TERRAFORM VERSION
+      # ========================================
+
+      - name: Verify Terraform version
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          terraform version
+
+          echo "Terraform CLI installed successfully"
+
+      # ========================================
+      # 4. CHECK TERRAFORM FORMATTING
+      # ========================================
 
       - name: Check Terraform formatting
+        shell: bash
         working-directory: ${{ inputs.working_directory }}
-        run: terraform fmt -check -recursive
+        run: |
+          set -euo pipefail
+
+          terraform fmt \
+            -check \
+            -recursive \
+            -diff
+
+          echo "Terraform formatting verified"
+
+      # ========================================
+      # 5. INITIALIZE TERRAFORM
+      # ========================================
 
       - name: Initialize Terraform
+        shell: bash
         working-directory: ${{ inputs.working_directory }}
-        run: terraform init -backend=false -input=false
+        run: |
+          set -euo pipefail
+
+          terraform init \
+            -backend=false \
+            -input=false \
+            -lockfile=readonly
+
+          echo "Terraform initialization successful"
+
+      # ========================================
+      # 6. VALIDATE TERRAFORM
+      # ========================================
 
       - name: Validate Terraform
+        shell: bash
         working-directory: ${{ inputs.working_directory }}
-        run: terraform validate
+        run: |
+          set -euo pipefail
+
+          terraform validate -no-color
+
+          echo "Terraform configuration is valid"
+
+      # ========================================
+      # 7. VALIDATION SUMMARY
+      # ========================================
+
+      - name: Generate validation summary
+        if: always()
+        shell: bash
+        env:
+          TERRAFORM_VERSION: ${{ inputs.terraform_version }}
+          WORKING_DIRECTORY: ${{ inputs.working_directory }}
+        run: |
+          {
+            echo "## Terraform Validation"
+            echo ""
+            echo "| Parameter | Value |"
+            echo "|---|---|"
+            echo "| Terraform version | $TERRAFORM_VERSION |"
+            echo "| Working directory | $WORKING_DIRECTORY |"
+            echo "| Repository | $GITHUB_REPOSITORY |"
+            echo "| Commit | $GITHUB_SHA |"
+            echo ""
+            echo "Validation workflow completed."
+          } >> "$GITHUB_STEP_SUMMARY"
