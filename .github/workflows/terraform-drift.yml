@@ -20,7 +20,7 @@ on:
         type: string
 
       drift_mode:
-        description: "Drift detection mode: normal or refresh-only"
+        description: "Drift detection mode"
         required: false
         type: string
         default: "normal"
@@ -58,7 +58,7 @@ jobs:
           persist-credentials: false
 
       # ========================================
-      # 2. VALIDATE INPUTS
+      # 2. VALIDATE CONFIGURATION
       # ========================================
 
       - name: Validate drift configuration
@@ -66,33 +66,53 @@ jobs:
         env:
           TARGET_ENV: ${{ inputs.environment }}
           DRIFT_MODE: ${{ inputs.drift_mode }}
+          WORKING_DIRECTORY: ${{ inputs.working_directory }}
         run: |
           set -euo pipefail
 
-          case "$TARGET_ENV" in
-            DEV)
-              echo "Environment: DEV"
-              ;;
-            *)
-              echo "::error::Environment not configured: $TARGET_ENV"
-              exit 1
-              ;;
-          esac
+          if [ "$TARGET_ENV" != "DEV" ]; then
+            echo "::error::Only DEV is currently supported"
+            exit 1
+          fi
 
           case "$DRIFT_MODE" in
             normal|refresh-only)
               echo "Drift mode: $DRIFT_MODE"
               ;;
             *)
-              echo "::error::Invalid drift mode: $DRIFT_MODE"
+              echo "::error::Invalid drift mode"
               exit 1
               ;;
           esac
 
+          if [ ! -d "$WORKING_DIRECTORY" ]; then
+            echo "::error::Terraform directory not found"
+            exit 1
+          fi
+
           echo "Drift configuration validated"
 
       # ========================================
-      # 3. AZURE OIDC AUTHENTICATION
+      # 3. VERIFY AZURE VARIABLES
+      # ========================================
+
+      - name: Verify Azure configuration
+        shell: bash
+        env:
+          CLIENT_ID: ${{ inputs.azure_client_id }}
+          TENANT_ID: ${{ inputs.azure_tenant_id }}
+          SUBSCRIPTION_ID: ${{ inputs.azure_subscription_id }}
+        run: |
+          set -euo pipefail
+
+          test -n "$CLIENT_ID"
+          test -n "$TENANT_ID"
+          test -n "$SUBSCRIPTION_ID"
+
+          echo "Azure configuration verified"
+
+      # ========================================
+      # 4. AZURE OIDC LOGIN
       # ========================================
 
       - name: Azure Login
@@ -103,27 +123,39 @@ jobs:
           subscription-id: ${{ inputs.azure_subscription_id }}
 
       # ========================================
-      # 4. VERIFY AZURE SUBSCRIPTION
+      # 5. VERIFY AZURE SUBSCRIPTION
       # ========================================
 
       - name: Verify Azure subscription
         shell: bash
         env:
           EXPECTED_SUBSCRIPTION: ${{ inputs.azure_subscription_id }}
+          EXPECTED_TENANT: ${{ inputs.azure_tenant_id }}
         run: |
           set -euo pipefail
 
-          ACTUAL_SUBSCRIPTION=$(az account show --query id -o tsv)
+          ACTUAL_SUBSCRIPTION=$(az account show \
+            --query id \
+            --output tsv)
+
+          ACTUAL_TENANT=$(az account show \
+            --query tenantId \
+            --output tsv)
 
           if [ "$ACTUAL_SUBSCRIPTION" != "$EXPECTED_SUBSCRIPTION" ]; then
             echo "::error::Azure subscription mismatch"
             exit 1
           fi
 
-          echo "Azure subscription verified"
+          if [ "$ACTUAL_TENANT" != "$EXPECTED_TENANT" ]; then
+            echo "::error::Azure tenant mismatch"
+            exit 1
+          fi
+
+          echo "Azure subscription and tenant verified"
 
       # ========================================
-      # 5. SETUP TERRAFORM
+      # 6. SETUP TERRAFORM
       # ========================================
 
       - name: Setup Terraform
@@ -133,7 +165,7 @@ jobs:
           terraform_wrapper: false
 
       # ========================================
-      # 6. TERRAFORM INIT
+      # 7. TERRAFORM INIT
       # ========================================
 
       - name: Terraform Init
@@ -152,15 +184,16 @@ jobs:
             -input=false \
             -lockfile=readonly
 
+          echo "Terraform initialization successful"
+
       # ========================================
-      # 7. DETECT INFRASTRUCTURE DRIFT
+      # 8. DETECT INFRASTRUCTURE DRIFT
       # ========================================
 
       - name: Detect infrastructure drift
         id: drift
         shell: bash
         working-directory: ${{ inputs.working_directory }}
-
         env:
           ARM_USE_OIDC: "true"
           ARM_USE_AZUREAD: "true"
@@ -168,49 +201,39 @@ jobs:
           ARM_TENANT_ID: ${{ inputs.azure_tenant_id }}
           ARM_SUBSCRIPTION_ID: ${{ inputs.azure_subscription_id }}
           DRIFT_MODE: ${{ inputs.drift_mode }}
-
         run: |
           set -euo pipefail
 
           echo "Running Terraform drift detection"
           echo "Mode: $DRIFT_MODE"
 
-          # Temporarily disable exit-on-error
-          # Terraform returns 2 when changes are detected.
+          PLAN_OPTIONS=(
+            -detailed-exitcode
+            -input=false
+            -lock-timeout=5m
+            -no-color
+          )
 
-          set +e
+          if [ "$DRIFT_MODE" = "refresh-only" ]; then
+            PLAN_OPTIONS+=(-refresh-only)
+          fi
 
-          case "$DRIFT_MODE" in
+          # Capture Terraform exit code safely.
+          # 0 = no changes
+          # 1 = error
+          # 2 = changes detected
 
-            normal)
-              terraform plan \
-                -detailed-exitcode \
-                -input=false \
-                -no-color \
-                > drift-report.txt 2>&1
+          if terraform plan \
+            "${PLAN_OPTIONS[@]}" \
+            > drift-report.txt 2>&1; then
 
-              EXIT_CODE=$?
-              ;;
+            EXIT_CODE=0
 
-            refresh-only)
-              terraform plan \
-                -refresh-only \
-                -detailed-exitcode \
-                -input=false \
-                -no-color \
-                > drift-report.txt 2>&1
+          else
 
-              EXIT_CODE=$?
-              ;;
+            EXIT_CODE=$?
 
-            *)
-              echo "::error::Invalid drift mode"
-              exit 1
-              ;;
-          esac
-
-          # Restore strict error handling
-          set -e
+          fi
 
           echo "exit_code=$EXIT_CODE" >> "$GITHUB_OUTPUT"
 
@@ -227,70 +250,92 @@ jobs:
               ;;
 
             1)
-              echo "::error::Terraform execution failed"
+              echo "::error::Terraform drift detection failed"
               exit 1
               ;;
 
             *)
-              echo "::error::Unexpected Terraform exit code: $EXIT_CODE"
+              echo "::error::Unexpected Terraform exit code"
               exit 1
               ;;
           esac
 
-          exit 0
-
       # ========================================
-      # 8. GENERATE DRIFT SUMMARY
+      # 9. GENERATE DRIFT SUMMARY
       # ========================================
 
-      - name: Generate drift summary
+      - name: Generate Drift Summary
         if: always()
         shell: bash
-
         env:
           TARGET_ENV: ${{ inputs.environment }}
           DRIFT_MODE: ${{ inputs.drift_mode }}
           DRIFT_EXIT_CODE: ${{ steps.drift.outputs.exit_code }}
           TERRAFORM_VERSION: ${{ inputs.terraform_version }}
-
+          DRIFT_STEP_RESULT: ${{ steps.drift.outcome }}
         run: |
+          set -euo pipefail
+
+          if [ "$DRIFT_STEP_RESULT" != "success" ]; then
+            STATUS="Drift detection failed"
+
+          else
+            case "$DRIFT_EXIT_CODE" in
+              0)
+                STATUS="No drift detected"
+                ;;
+              2)
+                STATUS="Infrastructure drift detected"
+                ;;
+              *)
+                STATUS="Drift detection failed"
+                ;;
+            esac
+          fi
+
           {
             echo "## Terraform Drift Detection"
             echo ""
+
             echo "| Parameter | Value |"
             echo "|---|---|"
+
             echo "| Environment | $TARGET_ENV |"
-            echo "| Mode | $DRIFT_MODE |"
+            echo "| Drift mode | $DRIFT_MODE |"
             echo "| Terraform version | $TERRAFORM_VERSION |"
             echo "| Commit | $GITHUB_SHA |"
+            echo "| Terraform exit code | ${DRIFT_EXIT_CODE:-N/A} |"
+            echo "| Status | $STATUS |"
 
-            case "$DRIFT_EXIT_CODE" in
+            echo ""
+            echo "### Execution Result"
+            echo ""
+            echo "**$STATUS**"
+            echo ""
 
-              0)
-                echo "| Status | No drift detected |"
-                ;;
+            if [ "$DRIFT_EXIT_CODE" = "2" ]; then
+              echo "Infrastructure differences were detected."
+              echo ""
+              echo "Review the drift report before taking action."
+            fi
 
-              2)
-                echo "| Status | Infrastructure drift detected |"
-                ;;
-
-              *)
-                echo "| Status | Drift detection failed |"
-                ;;
-            esac
+            echo ""
+            echo "No Terraform Apply was executed."
 
           } >> "$GITHUB_STEP_SUMMARY"
 
       # ========================================
-      # 9. UPLOAD DRIFT REPORT
+      # 10. UPLOAD DRIFT REPORT
       # ========================================
 
-      - name: Upload drift report
+      - name: Upload Drift Report
         if: always()
         uses: actions/upload-artifact@v4
-
         with:
           name: terraform-drift-${{ inputs.environment }}-${{ inputs.drift_mode }}
-          path: ${{ inputs.working_directory }}/drift-report.txt
+
+          path: |
+            ${{ inputs.working_directory }}/drift-report.txt
+
           retention-days: 7
           if-no-files-found: ignore
