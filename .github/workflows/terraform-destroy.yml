@@ -4,10 +4,12 @@ on:
   workflow_call:
     inputs:
       environment:
+        description: "Target environment"
         required: true
         type: string
 
       working_directory:
+        description: "Terraform root directory"
         required: true
         type: string
 
@@ -28,6 +30,17 @@ on:
         required: true
         type: string
 
+      plan_artifact:
+        description: "Destroy plan artifact name"
+        required: false
+        type: string
+        default: "terraform-DEV-destroy-plan"
+
+      expected_resources:
+        description: "JSON array of allowed resource addresses"
+        required: true
+        type: string
+
 permissions:
   contents: read
   id-token: write
@@ -39,8 +52,11 @@ jobs:
 
     steps:
 
-      # 1. Validate environment
-      - name: Verify request
+      # ========================================
+      # 1. VERIFY REQUEST
+      # ========================================
+
+      - name: Verify destroy request
         shell: bash
         env:
           TARGET_ENV: ${{ inputs.environment }}
@@ -53,11 +69,19 @@ jobs:
 
           echo "DEV destroy planning authorized"
 
-      # 2. Checkout
+      # ========================================
+      # 2. CHECKOUT
+      # ========================================
+
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
-      # 3. Azure OIDC
+      # ========================================
+      # 3. AZURE OIDC LOGIN
+      # ========================================
+
       - name: Azure Login
         uses: azure/login@v2
         with:
@@ -65,15 +89,22 @@ jobs:
           tenant-id: ${{ inputs.azure_tenant_id }}
           subscription-id: ${{ inputs.azure_subscription_id }}
 
-      # 4. Terraform installation
+      # ========================================
+      # 4. SETUP TERRAFORM
+      # ========================================
+
       - name: Setup Terraform
         uses: hashicorp/setup-terraform@v3
         with:
           terraform_version: ${{ inputs.terraform_version }}
           terraform_wrapper: false
 
-      # 5. Terraform Init
+      # ========================================
+      # 5. TERRAFORM INIT
+      # ========================================
+
       - name: Terraform Init
+        shell: bash
         working-directory: ${{ inputs.working_directory }}
         env:
           ARM_USE_OIDC: "true"
@@ -82,12 +113,18 @@ jobs:
           ARM_TENANT_ID: ${{ inputs.azure_tenant_id }}
           ARM_SUBSCRIPTION_ID: ${{ inputs.azure_subscription_id }}
         run: |
+          set -euo pipefail
+
           terraform init \
             -input=false \
             -lockfile=readonly
 
-      # 6. Terraform Destroy Plan
+      # ========================================
+      # 6. GENERATE DESTROY PLAN
+      # ========================================
+
       - name: Terraform Plan Destroy
+        shell: bash
         working-directory: ${{ inputs.working_directory }}
         env:
           ARM_USE_OIDC: "true"
@@ -96,21 +133,150 @@ jobs:
           ARM_TENANT_ID: ${{ inputs.azure_tenant_id }}
           ARM_SUBSCRIPTION_ID: ${{ inputs.azure_subscription_id }}
         run: |
+          set -euo pipefail
+
           terraform plan \
             -destroy \
             -input=false \
             -out=destroy.tfplan
 
-      # 7. Generate summary
-      - name: Generate Destroy Summary
+      # ========================================
+      # 7. VERIFY DESTROY PLAN
+      # ========================================
+
+      - name: Verify Destroy Plan
+        shell: bash
         working-directory: ${{ inputs.working_directory }}
+        env:
+          EXPECTED_RESOURCES: ${{ inputs.expected_resources }}
         run: |
+          set -euo pipefail
+
+          test -f destroy.tfplan
+
+          # Generate JSON locally for verification
+          terraform show -json destroy.tfplan > destroy-plan.json
+
+          # Validate expected resource list
+          echo "$EXPECTED_RESOURCES" |
+            jq -e '
+              type == "array"
+              and length > 0
+              and all(.[]; type == "string")
+              and (length == (unique | length))
+            ' > /dev/null
+
+          # Verify exact resources targeted for destruction
+          jq -e \
+            --argjson expected "$EXPECTED_RESOURCES" \
+            '
+              [
+                .resource_changes[]?
+                | select(.change.actions == ["delete"])
+                | .address
+              ] | sort == ($expected | sort)
+            ' destroy-plan.json > /dev/null
+
+          # Reject unexpected resource actions
+          jq -e '
+            all(
+              .resource_changes[]?;
+              .change.actions == ["delete"]
+              or .change.actions == ["no-op"]
+            )
+          ' destroy-plan.json > /dev/null
+
+          echo "Destroy plan contains only approved resource addresses"
+
+      # ========================================
+      # 8. GENERATE ARTIFACT METADATA
+      # ========================================
+
+      - name: Prepare Destroy Plan Artifact
+        shell: bash
+        working-directory: ${{ inputs.working_directory }}
+        env:
+          TARGET_ENV: ${{ inputs.environment }}
+        run: |
+          set -euo pipefail
+
+          sha256sum destroy.tfplan > destroy.tfplan.sha256
+
+          echo "$GITHUB_SHA" > destroy-commit.txt
+          echo "$GITHUB_RUN_ID" > destroy-run-id.txt
+          echo "$TARGET_ENV" > destroy-environment.txt
+          echo "PLAN_DESTROY" > destroy-action.txt
+
+          terraform version -json |
+            jq -r '.terraform_version' \
+            > destroy-terraform-version.txt
+
+          date -u +"%Y-%m-%dT%H:%M:%SZ" \
+            > destroy-created-at.txt
+
+          echo "Destroy plan metadata generated"
+
+      # ========================================
+      # 9. GENERATE DESTROY SUMMARY
+      # ========================================
+
+      - name: Generate Destroy Summary
+        shell: bash
+        working-directory: ${{ inputs.working_directory }}
+        env:
+          TARGET_ENV: ${{ inputs.environment }}
+        run: |
+          set -euo pipefail
+
+          DESTROY_COUNT=$(jq '
+            [
+              .resource_changes[]?
+              | select(.change.actions == ["delete"])
+            ] | length
+          ' destroy-plan.json)
+
           {
             echo "## Terraform Destroy Plan"
             echo ""
-            echo "Environment: DEV"
+            echo "| Parameter | Value |"
+            echo "|---|---|"
+            echo "| Environment | $TARGET_ENV |"
+            echo "| Action | PLAN_DESTROY |"
+            echo "| Resources to destroy | $DESTROY_COUNT |"
+            echo "| Terraform version | 1.14.0 |"
+            echo "| Actual destruction | Disabled |"
             echo ""
-            echo "Destroy planning completed."
+            echo "### Resources targeted for destruction"
             echo ""
-            echo "No Azure resources have been deleted."
+
+            jq -r '
+              .resource_changes[]?
+              | select(.change.actions == ["delete"])
+              | "- `" + .address + "`"
+            ' destroy-plan.json
+
+            echo ""
+            echo "**No Azure resources have been deleted.**"
           } >> "$GITHUB_STEP_SUMMARY"
+
+      # ========================================
+      # 10. UPLOAD SAVED DESTROY PLAN
+      # ========================================
+
+      - name: Upload Destroy Plan
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.plan_artifact }}
+
+          path: |
+            ${{ inputs.working_directory }}/destroy.tfplan
+            ${{ inputs.working_directory }}/destroy.tfplan.sha256
+            ${{ inputs.working_directory }}/destroy-commit.txt
+            ${{ inputs.working_directory }}/destroy-run-id.txt
+            ${{ inputs.working_directory }}/destroy-environment.txt
+            ${{ inputs.working_directory }}/destroy-action.txt
+            ${{ inputs.working_directory }}/destroy-terraform-version.txt
+            ${{ inputs.working_directory }}/destroy-created-at.txt
+
+          retention-days: 1
+          if-no-files-found: error
