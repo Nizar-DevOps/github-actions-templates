@@ -4,35 +4,41 @@ on:
   workflow_call:
     inputs:
       environment:
-        description: Target environment
+        description: "Target environment"
         required: true
         type: string
 
       working_directory:
-        description: Terraform working directory
+        description: "Terraform working directory"
         required: true
         type: string
 
       terraform_version:
-        description: Terraform version
+        description: "Terraform version"
         required: true
         type: string
 
       plan_artifact:
-        description: Saved Terraform plan artifact
+        description: "Saved Terraform plan artifact"
         required: true
         type: string
 
       deployment_action:
-        description: Requested deployment action
+        description: "Requested deployment action"
         required: true
         type: string
 
       dry_run:
-        description: Verify plan without applying
+        description: "Verify plan without applying"
         required: false
         type: boolean
         default: true
+
+      allow_destroy:
+        description: "Allow deletion or replacement of resources"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -58,6 +64,8 @@ jobs:
         env:
           TARGET_ENV: ${{ inputs.environment }}
           DEPLOY_ACTION: ${{ inputs.deployment_action }}
+          WORKING_DIR: ${{ inputs.working_directory }}
+          PLAN_ARTIFACT: ${{ inputs.plan_artifact }}
         run: |
           set -euo pipefail
 
@@ -65,6 +73,10 @@ jobs:
           test "$GITHUB_REF" = "refs/heads/main"
           test "$TARGET_ENV" = "DEV"
           test "$DEPLOY_ACTION" = "PLAN_APPLY"
+
+          # Restrict this release to the tested DEV layout
+          test "$WORKING_DIR" = "terraform"
+          test "$PLAN_ARTIFACT" = "terraform-DEV-plan"
 
           echo "Deployment context verified"
 
@@ -88,7 +100,7 @@ jobs:
           path: ${{ inputs.working_directory }}
 
       # ========================================
-      # 4. VERIFY SAVED PLAN
+      # 4. VERIFY SAVED PLAN METADATA
       # ========================================
 
       - name: Verify saved plan
@@ -100,6 +112,7 @@ jobs:
         run: |
           set -euo pipefail
 
+          # Required artifact files
           test -f tfplan
           test -f tfplan.sha256
           test -f plan-commit.txt
@@ -109,8 +122,10 @@ jobs:
           test -f plan-terraform-version.txt
           test -f plan-created-at.txt
 
+          # Verify checksum
           sha256sum --check tfplan.sha256
 
+          # Verify execution context
           test "$(cat plan-commit.txt)" = "$GITHUB_SHA"
           test "$(cat plan-environment.txt)" = "$TARGET_ENV"
           test "$(cat plan-run-id.txt)" = "$GITHUB_RUN_ID"
@@ -120,7 +135,7 @@ jobs:
           echo "Saved Terraform plan verified"
 
       # ========================================
-      # 5. VERIFY AZURE VARIABLES
+      # 5. VERIFY AZURE CONFIGURATION
       # ========================================
 
       - name: Verify Azure configuration
@@ -150,24 +165,40 @@ jobs:
           subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
 
       # ========================================
-      # 7. VERIFY AZURE SUBSCRIPTION
+      # 7. VERIFY AZURE IDENTITY AND SUBSCRIPTION
       # ========================================
 
-      - name: Verify Azure subscription
+      - name: Verify Azure identity
         shell: bash
         env:
+          EXPECTED_CLIENT_ID: ${{ vars.AZURE_APPLY_CLIENT_ID }}
           EXPECTED_SUBSCRIPTION: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+          EXPECTED_TENANT: ${{ vars.AZURE_TENANT_ID }}
         run: |
           set -euo pipefail
 
-          ACTUAL_SUBSCRIPTION=$(az account show --query id -o tsv)
+          ACCOUNT_JSON=$(az account show --output json)
 
-          if [ "$ACTUAL_SUBSCRIPTION" != "$EXPECTED_SUBSCRIPTION" ]; then
-            echo "::error::Azure subscription mismatch"
-            exit 1
-          fi
+          ACTUAL_SUBSCRIPTION=$(echo "$ACCOUNT_JSON" |
+            jq -r '.id')
+
+          ACTUAL_TENANT=$(echo "$ACCOUNT_JSON" |
+            jq -r '.tenantId')
+
+          ACTUAL_CLIENT_ID=$(echo "$ACCOUNT_JSON" |
+            jq -r '.user.name')
+
+          ACTUAL_IDENTITY_TYPE=$(echo "$ACCOUNT_JSON" |
+            jq -r '.user.type')
+
+          test "$ACTUAL_SUBSCRIPTION" = "$EXPECTED_SUBSCRIPTION"
+          test "$ACTUAL_TENANT" = "$EXPECTED_TENANT"
+          test "$ACTUAL_CLIENT_ID" = "$EXPECTED_CLIENT_ID"
+          test "$ACTUAL_IDENTITY_TYPE" = "servicePrincipal"
 
           echo "Azure subscription verified"
+          echo "Azure tenant verified"
+          echo "Azure Apply identity verified"
 
       # ========================================
       # 8. SETUP TERRAFORM
@@ -200,7 +231,79 @@ jobs:
             -lockfile=readonly
 
       # ========================================
-      # 10. VERIFY DEPLOYMENT MODE
+      # 10. VERIFY TERRAFORM STATE ACCESS
+      # ========================================
+
+      - name: Verify Terraform state access
+        shell: bash
+        working-directory: ${{ inputs.working_directory }}
+        env:
+          ARM_USE_OIDC: "true"
+          ARM_USE_AZUREAD: "true"
+          ARM_CLIENT_ID: ${{ vars.AZURE_APPLY_CLIENT_ID }}
+          ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+          ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+        run: |
+          set -euo pipefail
+
+          terraform state list > /dev/null
+
+          echo "Terraform remote state is accessible"
+
+      # ========================================
+      # 11. VERIFY SAVED PLAN ACTIONS
+      # ========================================
+
+      - name: Verify Terraform plan actions
+        shell: bash
+        working-directory: ${{ inputs.working_directory }}
+        env:
+          ALLOW_DESTROY: ${{ inputs.allow_destroy }}
+        run: |
+          set -euo pipefail
+
+          # Convert saved plan to JSON locally
+          terraform show -json tfplan > tfplan-review.json
+
+          # Reject deletions and replacements by default
+          if [ "$ALLOW_DESTROY" != "true" ]; then
+
+            jq -e '
+              all(
+                .resource_changes[]?;
+                (.change.actions | index("delete") | not)
+              )
+            ' tfplan-review.json > /dev/null
+
+            echo "No destructive resource actions detected"
+
+          else
+            echo "::warning::Destructive changes are permitted"
+          fi
+
+          # Reject unexpected Terraform actions
+          jq -e '
+            all(
+              .resource_changes[]?;
+              (
+                .change.actions == ["no-op"]
+                or .change.actions == ["create"]
+                or .change.actions == ["update"]
+                or .change.actions == ["delete"]
+                or .change.actions == ["delete", "create"]
+                or .change.actions == ["create", "delete"]
+                or .change.actions == ["read"]
+              )
+            )
+          ' tfplan-review.json > /dev/null
+
+          # Remove sensitive JSON immediately
+          rm -f tfplan-review.json
+
+          echo "Terraform plan actions verified"
+
+      # ========================================
+      # 12. VERIFY DEPLOYMENT MODE
       # ========================================
 
       - name: Verify deployment mode
@@ -211,13 +314,14 @@ jobs:
           set -euo pipefail
 
           if [ "$DRY_RUN" = "true" ]; then
-            echo "Dry-run enabled: Terraform Apply will be skipped"
+            echo "Dry-run enabled"
+            echo "Terraform Apply will be skipped"
           else
             echo "Real Terraform Apply requested"
           fi
 
       # ========================================
-      # 11. TERRAFORM APPLY
+      # 13. TERRAFORM APPLY
       # ========================================
 
       - name: Terraform Apply
@@ -238,7 +342,7 @@ jobs:
             tfplan
 
       # ========================================
-      # 12. VERIFY DEPLOYMENT
+      # 14. VERIFY DEPLOYMENT
       # ========================================
 
       - name: Terraform Output
@@ -251,4 +355,5 @@ jobs:
           ARM_CLIENT_ID: ${{ vars.AZURE_APPLY_CLIENT_ID }}
           ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
           ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
-        run: terraform output
+        run: |
+          terraform output
