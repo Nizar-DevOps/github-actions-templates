@@ -9,7 +9,7 @@ on:
         type: string
 
       working_directory:
-        description: "Terraform root directory"
+        description: "Terraform working directory"
         required: true
         type: string
 
@@ -32,63 +32,79 @@ on:
         type: string
 
       plan_artifact:
-        description: "Destroy plan artifact name"
+        description: "Saved destroy plan artifact"
         required: false
         type: string
         default: "terraform-DEV-destroy-plan"
 
       expected_resources:
-        description: "JSON array of allowed resource addresses"
+        description: "JSON array of expected resource addresses"
         required: true
         type: string
 
+      execute_destroy:
+        description: "Enable the destroy verification job"
+        required: false
+        type: boolean
+        default: false
+
+      confirmation:
+        description: "Explicit operator confirmation"
+        required: false
+        type: string
+        default: "No"
+
+      dry_run:
+        description: "Verify without deleting resources"
+        required: false
+        type: boolean
+        default: true
+
 permissions:
   contents: read
+  actions: read
   id-token: write
 
 jobs:
+
+  # ==========================================
+  # 1. TERRAFORM DESTROY PLAN
+  # ==========================================
+
   terraform-destroy-plan:
     name: Terraform Destroy Plan
     runs-on: ubuntu-latest
 
     steps:
 
-      # ========================================
-      # 1. VERIFY REQUEST
-      # ========================================
-
       - name: Verify destroy request
         shell: bash
         env:
           TARGET_ENV: ${{ inputs.environment }}
           WORKING_DIR: ${{ inputs.working_directory }}
+          EXECUTE_DESTROY: ${{ inputs.execute_destroy }}
+          CONFIRMATION: ${{ inputs.confirmation }}
+          PLAN_ARTIFACT: ${{ inputs.plan_artifact }}
         run: |
           set -euo pipefail
 
-          if [ "$GITHUB_EVENT_NAME" != "workflow_dispatch" ]; then
-            echo "::error::Manual execution required"
-            exit 1
+          test "$GITHUB_EVENT_NAME" = "workflow_dispatch"
+          test "$GITHUB_REF" = "refs/heads/main"
+          test "$TARGET_ENV" = "DEV"
+          test "$WORKING_DIR" = "terraform"
+          test "$PLAN_ARTIFACT" = "terraform-DEV-destroy-plan"
+
+          if [ "$EXECUTE_DESTROY" = "true" ]; then
+            if [ "$CONFIRMATION" != "Yes" ]; then
+              echo "::error::DESTROY requires confirmation Yes"
+              exit 1
+            fi
           fi
 
-          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
-            echo "::error::Only main is authorized"
-            exit 1
-          fi
-
-          if [ "$TARGET_ENV" != "DEV" ]; then
-            echo "::error::Only DEV is configured"
-            exit 1
-          fi
-
-          if [ "$WORKING_DIR" != "terraform" ]; then
-            echo "::error::Unexpected Terraform directory"
-            exit 1
-          fi
-
-          echo "DEV destroy planning request verified"
+          echo "Destroy request verified"
 
       # ========================================
-      # 2. CHECKOUT
+      # CHECKOUT
       # ========================================
 
       - name: Checkout repository
@@ -97,26 +113,7 @@ jobs:
           persist-credentials: false
 
       # ========================================
-      # 3. VERIFY AZURE CONFIGURATION
-      # ========================================
-
-      - name: Verify Azure configuration
-        shell: bash
-        env:
-          CLIENT_ID: ${{ inputs.azure_client_id }}
-          TENANT_ID: ${{ inputs.azure_tenant_id }}
-          SUBSCRIPTION_ID: ${{ inputs.azure_subscription_id }}
-        run: |
-          set -euo pipefail
-
-          test -n "$CLIENT_ID"
-          test -n "$TENANT_ID"
-          test -n "$SUBSCRIPTION_ID"
-
-          echo "Azure configuration verified"
-
-      # ========================================
-      # 4. AZURE OIDC LOGIN
+      # AZURE OIDC - PLAN IDENTITY
       # ========================================
 
       - name: Azure Login
@@ -126,10 +123,6 @@ jobs:
           tenant-id: ${{ inputs.azure_tenant_id }}
           subscription-id: ${{ inputs.azure_subscription_id }}
 
-      # ========================================
-      # 5. VERIFY AZURE SUBSCRIPTION
-      # ========================================
-
       - name: Verify Azure subscription
         shell: bash
         env:
@@ -137,9 +130,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          ACTUAL_SUBSCRIPTION=$(az account show \
-            --query id \
-            --output tsv)
+          ACTUAL_SUBSCRIPTION=$(az account show --query id -o tsv)
 
           if [ "$ACTUAL_SUBSCRIPTION" != "$EXPECTED_SUBSCRIPTION" ]; then
             echo "::error::Azure subscription mismatch"
@@ -149,7 +140,7 @@ jobs:
           echo "Azure subscription verified"
 
       # ========================================
-      # 6. SETUP TERRAFORM
+      # SETUP TERRAFORM
       # ========================================
 
       - name: Setup Terraform
@@ -159,7 +150,7 @@ jobs:
           terraform_wrapper: false
 
       # ========================================
-      # 7. TERRAFORM INIT
+      # TERRAFORM INIT
       # ========================================
 
       - name: Terraform Init
@@ -179,7 +170,7 @@ jobs:
             -lockfile=readonly
 
       # ========================================
-      # 8. GENERATE DESTROY PLAN
+      # GENERATE DESTROY PLAN
       # ========================================
 
       - name: Terraform Plan Destroy
@@ -197,11 +188,12 @@ jobs:
           terraform plan \
             -destroy \
             -input=false \
+            -lock-timeout=5m \
             -out=destroy.tfplan \
             -no-color
 
       # ========================================
-      # 9. VERIFY DESTROY PLAN
+      # VERIFY DESTROY PLAN
       # ========================================
 
       - name: Verify Destroy Plan
@@ -222,7 +214,7 @@ jobs:
             and (length == (unique | length))
           ' > /dev/null
 
-          # Generate local JSON representation
+          # Convert saved plan to JSON
           terraform show -json destroy.tfplan > destroy-plan.json
 
           # Verify exact deletion targets
@@ -238,7 +230,7 @@ jobs:
               ) == ($expected | sort)
             ' destroy-plan.json > /dev/null
 
-          # Reject unexpected resource actions
+          # Reject unexpected actions
           jq -e '
             all(
               .resource_changes[]?;
@@ -247,10 +239,10 @@ jobs:
             )
           ' destroy-plan.json > /dev/null
 
-          echo "Destroy plan verification successful"
+          echo "Destroy plan verified"
 
       # ========================================
-      # 10. PREPARE ARTIFACT METADATA
+      # PREPARE ARTIFACT METADATA
       # ========================================
 
       - name: Prepare Destroy Plan Artifact
@@ -278,7 +270,7 @@ jobs:
           echo "Destroy plan metadata generated"
 
       # ========================================
-      # 11. GENERATE DESTROY SUMMARY
+      # GENERATE SUMMARY
       # ========================================
 
       - name: Generate Destroy Summary
@@ -287,6 +279,8 @@ jobs:
         env:
           TARGET_ENV: ${{ inputs.environment }}
           TERRAFORM_VERSION: ${{ inputs.terraform_version }}
+          EXECUTE_DESTROY: ${{ inputs.execute_destroy }}
+          DRY_RUN: ${{ inputs.dry_run }}
         run: |
           set -euo pipefail
 
@@ -303,14 +297,13 @@ jobs:
             echo "| Parameter | Value |"
             echo "|---|---|"
             echo "| Environment | $TARGET_ENV |"
-            echo "| Action | PLAN_DESTROY |"
             echo "| Resources to destroy | $DESTROY_COUNT |"
             echo "| Terraform version | $TERRAFORM_VERSION |"
             echo "| Commit | $GITHUB_SHA |"
-            echo "| Actual destruction | Disabled |"
+            echo "| Execute destroy | $EXECUTE_DESTROY |"
+            echo "| Dry-run | $DRY_RUN |"
             echo ""
-
-            echo "### Resources targeted for destruction"
+            echo "### Resources targeted"
             echo ""
 
             jq -r '
@@ -319,31 +312,26 @@ jobs:
               | "- `" + .address + "`"
             ' destroy-plan.json
 
-            echo ""
-            echo "**No Azure resources have been deleted.**"
-
           } >> "$GITHUB_STEP_SUMMARY"
 
       # ========================================
-      # 12. REMOVE TEMPORARY JSON
+      # REMOVE TEMPORARY JSON
       # ========================================
 
-      - name: Remove temporary plan JSON
+      - name: Remove temporary JSON
         if: always()
         shell: bash
         working-directory: ${{ inputs.working_directory }}
-        run: |
-          rm -f destroy-plan.json
+        run: rm -f destroy-plan.json
 
       # ========================================
-      # 13. UPLOAD SAVED DESTROY PLAN
+      # UPLOAD DESTROY PLAN
       # ========================================
 
       - name: Upload Destroy Plan
         uses: actions/upload-artifact@v4
         with:
           name: ${{ inputs.plan_artifact }}
-
           path: |
             ${{ inputs.working_directory }}/destroy.tfplan
             ${{ inputs.working_directory }}/destroy.tfplan.sha256
@@ -353,6 +341,249 @@ jobs:
             ${{ inputs.working_directory }}/destroy-action.txt
             ${{ inputs.working_directory }}/destroy-terraform-version.txt
             ${{ inputs.working_directory }}/destroy-created-at.txt
-
           retention-days: 1
           if-no-files-found: error
+
+  # ==========================================
+  # 2. TERRAFORM DESTROY APPLY
+  # ==========================================
+
+  terraform-destroy-apply:
+    name: Terraform Destroy Apply DEV
+    runs-on: ubuntu-latest
+
+    needs:
+      - terraform-destroy-plan
+
+    if: ${{ inputs.execute_destroy }}
+
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+
+    environment:
+      name: DEV
+
+    steps:
+
+      # ========================================
+      # VERIFY AUTHORIZATION
+      # ========================================
+
+      - name: Verify destroy authorization
+        shell: bash
+        env:
+          TARGET_ENV: ${{ inputs.environment }}
+          CONFIRMATION: ${{ inputs.confirmation }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+
+          test "$GITHUB_EVENT_NAME" = "workflow_dispatch"
+          test "$GITHUB_REF" = "refs/heads/main"
+          test "$TARGET_ENV" = "DEV"
+          test "$CONFIRMATION" = "Yes"
+
+          if [ "$DRY_RUN" = "true" ]; then
+            echo "Destroy verification only"
+          else
+            echo "Real infrastructure destruction authorized"
+          fi
+
+      # ========================================
+      # CHECKOUT
+      # ========================================
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # ========================================
+      # DOWNLOAD SAVED PLAN
+      # ========================================
+
+      - name: Download Destroy Plan
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.plan_artifact }}
+          path: ${{ inputs.working_directory }}
+
+      # ========================================
+      # VERIFY ARTIFACT
+      # ========================================
+
+      - name: Verify saved destroy plan
+        shell: bash
+        working-directory: ${{ inputs.working_directory }}
+        env:
+          TARGET_ENV: ${{ inputs.environment }}
+          EXPECTED_VERSION: ${{ inputs.terraform_version }}
+        run: |
+          set -euo pipefail
+
+          test -f destroy.tfplan
+          test -f destroy.tfplan.sha256
+          test -f destroy-commit.txt
+          test -f destroy-run-id.txt
+          test -f destroy-environment.txt
+          test -f destroy-action.txt
+          test -f destroy-terraform-version.txt
+          test -f destroy-created-at.txt
+
+          sha256sum --check destroy.tfplan.sha256
+
+          test "$(cat destroy-commit.txt)" = "$GITHUB_SHA"
+          test "$(cat destroy-run-id.txt)" = "$GITHUB_RUN_ID"
+          test "$(cat destroy-environment.txt)" = "$TARGET_ENV"
+          test "$(cat destroy-action.txt)" = "PLAN_DESTROY"
+          test "$(cat destroy-terraform-version.txt)" = "$EXPECTED_VERSION"
+
+          echo "Saved destroy plan verified"
+
+      # ========================================
+      # AZURE OIDC - APPLY IDENTITY
+      # ========================================
+
+      - name: Azure Login
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_APPLY_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      # ========================================
+      # VERIFY SUBSCRIPTION
+      # ========================================
+
+      - name: Verify Azure subscription
+        shell: bash
+        env:
+          EXPECTED_SUBSCRIPTION: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+          PLAN_SUBSCRIPTION: ${{ inputs.azure_subscription_id }}
+        run: |
+          set -euo pipefail
+
+          ACTUAL_SUBSCRIPTION=$(az account show --query id -o tsv)
+
+          test -n "$EXPECTED_SUBSCRIPTION"
+          test "$ACTUAL_SUBSCRIPTION" = "$EXPECTED_SUBSCRIPTION"
+          test "$ACTUAL_SUBSCRIPTION" = "$PLAN_SUBSCRIPTION"
+
+          echo "Azure subscription verified"
+
+      # ========================================
+      # SETUP TERRAFORM
+      # ========================================
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ inputs.terraform_version }}
+          terraform_wrapper: false
+
+      # ========================================
+      # TERRAFORM INIT
+      # ========================================
+
+      - name: Terraform Init
+        shell: bash
+        working-directory: ${{ inputs.working_directory }}
+        env:
+          ARM_USE_OIDC: "true"
+          ARM_USE_AZUREAD: "true"
+          ARM_CLIENT_ID: ${{ vars.AZURE_APPLY_CLIENT_ID }}
+          ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+          ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+        run: |
+          set -euo pipefail
+
+          terraform init \
+            -input=false \
+            -lockfile=readonly
+
+      # ========================================
+      # VERIFY DESTROY RESOURCES
+      # ========================================
+
+      - name: Verify destroy resources
+        shell: bash
+        working-directory: ${{ inputs.working_directory }}
+        env:
+          EXPECTED_RESOURCES: ${{ inputs.expected_resources }}
+        run: |
+          set -euo pipefail
+
+          terraform show -json destroy.tfplan > destroy-review.json
+
+          jq -e \
+            --argjson expected "$EXPECTED_RESOURCES" \
+            '
+              (
+                [
+                  .resource_changes[]?
+                  | select(.change.actions == ["delete"])
+                  | .address
+                ] | sort
+              ) == ($expected | sort)
+            ' destroy-review.json > /dev/null
+
+          jq -e '
+            all(
+              .resource_changes[]?;
+              .change.actions == ["delete"]
+              or .change.actions == ["no-op"]
+            )
+          ' destroy-review.json > /dev/null
+
+          rm -f destroy-review.json
+
+          echo "Destroy resource allowlist verified"
+
+      # ========================================
+      # TERRAFORM DESTROY APPLY
+      # ========================================
+
+      - name: Terraform Destroy Apply
+        if: ${{ !inputs.dry_run }}
+        shell: bash
+        working-directory: ${{ inputs.working_directory }}
+        env:
+          ARM_USE_OIDC: "true"
+          ARM_USE_AZUREAD: "true"
+          ARM_CLIENT_ID: ${{ vars.AZURE_APPLY_CLIENT_ID }}
+          ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+          ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+        run: |
+          set -euo pipefail
+
+          terraform apply \
+            -input=false \
+            destroy.tfplan
+
+      # ========================================
+      # VERIFY TERRAFORM STATE
+      # ========================================
+
+      - name: Verify Terraform state
+        if: ${{ !inputs.dry_run }}
+        shell: bash
+        working-directory: ${{ inputs.working_directory }}
+        env:
+          ARM_USE_OIDC: "true"
+          ARM_USE_AZUREAD: "true"
+          ARM_CLIENT_ID: ${{ vars.AZURE_APPLY_CLIENT_ID }}
+          ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+          ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+        run: |
+          set -euo pipefail
+
+          REMAINING=$(terraform state list)
+
+          if [ -n "$REMAINING" ]; then
+            echo "::error::Terraform state still contains resources"
+            exit 1
+          fi
+
+          echo "Terraform state is empty"
