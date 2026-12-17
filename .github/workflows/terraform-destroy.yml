@@ -62,6 +62,7 @@ permissions:
   id-token: write
 
 jobs:
+
   # ==========================================
   # 1. TERRAFORM DESTROY PLAN
   # ==========================================
@@ -74,6 +75,7 @@ jobs:
       name: ${{ inputs.environment }}
 
     steps:
+
       # ========================================
       # 1. VERIFY REQUEST
       # ========================================
@@ -104,9 +106,10 @@ jobs:
             exit 1
           fi
 
-          echo "$EXPECTED_RESOURCES" | jq -e '
+          # Validate allowlist format.
+          # Empty arrays are allowed for PLAN_DESTROY.
+          printf '%s\n' "$EXPECTED_RESOURCES" | jq -e '
             type == "array"
-            and length > 0
             and all(.[]; type == "string" and length > 0)
             and (length == (unique | length))
           ' > /dev/null
@@ -246,7 +249,32 @@ jobs:
           echo "Terraform initialization successful"
 
       # ========================================
-      # 9. GENERATE DESTROY PLAN
+      # 9. VERIFY REMOTE STATE
+      # ========================================
+
+      - name: Verify Terraform state access
+        shell: bash
+        working-directory: ${{ inputs.working_directory }}
+        env:
+          ARM_USE_OIDC: "true"
+          ARM_USE_AZUREAD: "true"
+          ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+          ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+          ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+        run: |
+          set -euo pipefail
+
+          # Verify access without displaying state contents.
+          # A missing state is not treated as proof of an empty state.
+          if ! terraform state pull > /dev/null; then
+            echo "::error::Remote Terraform state unavailable"
+            exit 1
+          fi
+
+          echo "Remote Terraform state accessible"
+
+      # ========================================
+      # 10. GENERATE DESTROY PLAN
       # ========================================
 
       - name: Terraform Plan Destroy
@@ -273,7 +301,7 @@ jobs:
           echo "Terraform destroy plan generated"
 
       # ========================================
-      # 10. VERIFY DESTROY PLAN
+      # 11. VERIFY DESTROY PLAN
       # ========================================
 
       - name: Verify Destroy Plan
@@ -281,6 +309,7 @@ jobs:
         working-directory: ${{ inputs.working_directory }}
         env:
           EXPECTED_RESOURCES: ${{ inputs.expected_resources }}
+          EXECUTE_DESTROY: ${{ inputs.execute_destroy }}
         run: |
           set -euo pipefail
 
@@ -288,7 +317,40 @@ jobs:
 
           terraform show -json destroy.tfplan > destroy-plan.json
 
-          jq -e \
+          # Verify that only supported actions exist.
+          jq -e '
+            all(
+              .resource_changes[]?;
+              .change.actions == ["delete"]
+              or .change.actions == ["no-op"]
+            )
+          ' destroy-plan.json > /dev/null
+
+          # Count deletion actions.
+          DESTROY_COUNT=$(jq -r '
+            [
+              .resource_changes[]?
+              | select(.change.actions == ["delete"])
+            ] | length
+          ' destroy-plan.json)
+
+          echo "Resources scheduled for deletion: $DESTROY_COUNT"
+
+          # Empty plans are accepted for PLAN_DESTROY only.
+          if [ "$DESTROY_COUNT" -eq 0 ]; then
+
+            if [ "$EXECUTE_DESTROY" = "true" ]; then
+              echo "::error::No resources to destroy"
+              exit 1
+            fi
+
+            echo "No resources scheduled for destruction"
+            echo "Destroy Plan completed successfully"
+            exit 0
+          fi
+
+          # Exact allowlist verification.
+          if ! jq -e \
             --argjson expected "$EXPECTED_RESOURCES" \
             '
               (
@@ -298,20 +360,17 @@ jobs:
                   | .address
                 ] | sort
               ) == ($expected | sort)
-            ' destroy-plan.json > /dev/null
+            ' destroy-plan.json > /dev/null; then
 
-          jq -e '
-            all(
-              .resource_changes[]?;
-              .change.actions == ["delete"]
-              or .change.actions == ["no-op"]
-            )
-          ' destroy-plan.json > /dev/null
+            echo "::error::Destroy resource allowlist mismatch"
+            exit 1
+          fi
 
+          echo "Destroy resource allowlist verified"
           echo "Destroy plan verified"
 
       # ========================================
-      # 11. PREPARE ARTIFACT METADATA
+      # 12. PREPARE ARTIFACT METADATA
       # ========================================
 
       - name: Prepare Destroy Plan Artifact
@@ -354,7 +413,7 @@ jobs:
           echo "Destroy plan metadata generated"
 
       # ========================================
-      # 12. GENERATE SUMMARY
+      # 13. GENERATE SUMMARY
       # ========================================
 
       - name: Generate Destroy Summary
@@ -367,7 +426,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          DESTROY_COUNT=$(jq '
+          DESTROY_COUNT=$(jq -r '
             [
               .resource_changes[]?
               | select(.change.actions == ["delete"])
@@ -388,16 +447,20 @@ jobs:
             echo "### Resources targeted"
             echo ""
 
-            jq -r '
-              .resource_changes[]?
-              | select(.change.actions == ["delete"])
-              | "- `" + .address + "`"
-            ' destroy-plan.json
+            if [ "$DESTROY_COUNT" -eq 0 ]; then
+              echo "No resources scheduled for destruction."
+            else
+              jq -r '
+                .resource_changes[]?
+                | select(.change.actions == ["delete"])
+                | "- `" + .address + "`"
+              ' destroy-plan.json
+            fi
 
           } >> "$GITHUB_STEP_SUMMARY"
 
       # ========================================
-      # 13. CLEAN TEMPORARY JSON
+      # 14. CLEAN TEMPORARY JSON
       # ========================================
 
       - name: Remove temporary JSON
@@ -408,7 +471,7 @@ jobs:
           rm -f destroy-plan.json
 
       # ========================================
-      # 14. UPLOAD DESTROY PLAN
+      # 15. UPLOAD DESTROY PLAN
       # ========================================
 
       - name: Upload Destroy Plan
@@ -459,6 +522,7 @@ jobs:
       cancel-in-progress: false
 
     steps:
+
       # ========================================
       # 1. VERIFY AUTHORIZATION
       # ========================================
@@ -709,7 +773,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          echo "$EXPECTED_RESOURCES" | jq -e '
+          printf '%s\n' "$EXPECTED_RESOURCES" | jq -e '
             type == "array"
             and length > 0
             and all(.[]; type == "string" and length > 0)
@@ -737,6 +801,18 @@ jobs:
               or .change.actions == ["no-op"]
             )
           ' destroy-review.json > /dev/null
+
+          DESTROY_COUNT=$(jq -r '
+            [
+              .resource_changes[]?
+              | select(.change.actions == ["delete"])
+            ] | length
+          ' destroy-review.json)
+
+          if [ "$DESTROY_COUNT" -eq 0 ]; then
+            echo "::error::No resources to destroy"
+            exit 1
+          fi
 
           echo "Destroy resource allowlist verified"
 
