@@ -1,0 +1,94 @@
+name: Terraform Orchestrator
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        description: "Target environment"
+        required: true
+        type: string
+
+      action:
+        description: "Requested Terraform operation"
+        required: true
+        type: string
+
+      confirmation:
+        description: "Explicit deployment confirmation"
+        required: true
+        type: string
+
+      working_directory:
+        description: "Terraform root directory"
+        required: true
+        type: string
+
+      backend_config:
+        description: "Terraform backend configuration"
+        required: true
+        type: string
+
+      var_file:
+        description: "Terraform variables file"
+        required: true
+        type: string
+
+      terraform_version:
+        description: "Terraform version"
+        required: false
+        type: string
+        default: "1.14.0"
+
+      plan_artifact:
+        description: "Saved Terraform plan artifact"
+        required: true
+        type: string
+
+      expected_resources:
+        description: "JSON array of destroy-allowed resources"
+        required: false
+        type: string
+        default: "[]"
+
+      dry_run:
+        description: "Verify without modifying infrastructure"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  actions: read
+  id-token: write
+
+jobs:
+  validate:
+    uses: ./.github/workflows/terraform-validate.yml
+    with:
+      working_directory: ${{ inputs.working_directory }}
+      terraform_version: ${{ inputs.terraform_version }}
+
+  checkov:
+    uses: ./.github/workflows/terraform-checkov.yml
+    with:
+      working_directory: ${{ inputs.working_directory }}
+      fail_on_error: true
+
+  plan:
+    needs:
+      - validate
+      - checkov
+
+    if: ${{ inputs.action == 'PLAN' || inputs.action == 'PLAN_APPLY' }}
+
+    uses: ./.github/workflows/terraform-plan.yml
+
+    with:
+      environment: ${{ inputs.environment }}
+      working_directory: ${{ inputs.working_directory }}
+      backend_config: ${{ inputs.backend_config }}
+      var_file: ${{ inputs.var_file }}
+      terraform_version: ${{ inputs.terraform_version }}
+      save_plan: ${{ inputs.action == 'PLAN_APPLY' }}
+      plan_artifact: ${{ inputs.plan_artifact }}
+      deployment_action: PLAN_ONLY

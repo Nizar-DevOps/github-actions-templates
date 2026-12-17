@@ -3,8 +3,19 @@ name: Terraform Drift Detection
 on:
   workflow_call:
     inputs:
+
       working_directory:
         description: "Terraform root directory"
+        required: true
+        type: string
+
+      backend_config:
+        description: "Terraform backend configuration file"
+        required: true
+        type: string
+
+      var_file:
+        description: "Terraform variables file"
         required: true
         type: string
 
@@ -42,9 +53,13 @@ permissions:
   id-token: write
 
 jobs:
+
   drift:
     name: Terraform Drift Detection
     runs-on: ubuntu-latest
+
+    environment:
+      name: ${{ inputs.environment }}
 
     steps:
 
@@ -67,13 +82,15 @@ jobs:
           TARGET_ENV: ${{ inputs.environment }}
           DRIFT_MODE: ${{ inputs.drift_mode }}
           WORKING_DIRECTORY: ${{ inputs.working_directory }}
+          BACKEND_CONFIG: ${{ inputs.backend_config }}
+          VAR_FILE: ${{ inputs.var_file }}
         run: |
           set -euo pipefail
 
-          if [ "$TARGET_ENV" != "DEV" ]; then
-            echo "::error::Only DEV is currently supported"
-            exit 1
-          fi
+          test -n "$TARGET_ENV"
+          test -n "$WORKING_DIRECTORY"
+          test -n "$BACKEND_CONFIG"
+          test -n "$VAR_FILE"
 
           case "$DRIFT_MODE" in
             normal|refresh-only)
@@ -85,15 +102,30 @@ jobs:
               ;;
           esac
 
-          if [ ! -d "$WORKING_DIRECTORY" ]; then
-            echo "::error::Terraform directory not found"
-            exit 1
-          fi
+          # Validate relative paths
+          for path in \
+            "$WORKING_DIRECTORY" \
+            "$BACKEND_CONFIG" \
+            "$VAR_FILE"
+          do
+            if [[ "$path" = /* ]] ||
+               [[ "$path" = *".."* ]] ||
+               [[ "$path" = *\\* ]] ||
+               [[ "$path" = *$'\n'* ]]; then
+
+              echo "::error::Invalid Terraform path"
+              exit 1
+            fi
+          done
+
+          test -d "$WORKING_DIRECTORY"
+          test -f "$WORKING_DIRECTORY/$BACKEND_CONFIG"
+          test -f "$WORKING_DIRECTORY/$VAR_FILE"
 
           echo "Drift configuration validated"
 
       # ========================================
-      # 3. VERIFY AZURE VARIABLES
+      # 3. VERIFY AZURE CONFIGURATION
       # ========================================
 
       - name: Verify Azure configuration
@@ -172,6 +204,8 @@ jobs:
         shell: bash
         working-directory: ${{ inputs.working_directory }}
         env:
+          BACKEND_CONFIG: ${{ inputs.backend_config }}
+
           ARM_USE_OIDC: "true"
           ARM_USE_AZUREAD: "true"
           ARM_CLIENT_ID: ${{ inputs.azure_client_id }}
@@ -181,6 +215,8 @@ jobs:
           set -euo pipefail
 
           terraform init \
+            -backend-config="$BACKEND_CONFIG" \
+            -reconfigure \
             -input=false \
             -lockfile=readonly
 
@@ -195,12 +231,14 @@ jobs:
         shell: bash
         working-directory: ${{ inputs.working_directory }}
         env:
+          VAR_FILE: ${{ inputs.var_file }}
+          DRIFT_MODE: ${{ inputs.drift_mode }}
+
           ARM_USE_OIDC: "true"
           ARM_USE_AZUREAD: "true"
           ARM_CLIENT_ID: ${{ inputs.azure_client_id }}
           ARM_TENANT_ID: ${{ inputs.azure_tenant_id }}
           ARM_SUBSCRIPTION_ID: ${{ inputs.azure_subscription_id }}
-          DRIFT_MODE: ${{ inputs.drift_mode }}
         run: |
           set -euo pipefail
 
@@ -212,17 +250,14 @@ jobs:
             -input=false
             -lock-timeout=5m
             -no-color
+            -var-file="$VAR_FILE"
           )
 
           if [ "$DRIFT_MODE" = "refresh-only" ]; then
             PLAN_OPTIONS+=(-refresh-only)
           fi
 
-          # Capture Terraform exit code safely.
-          # 0 = no changes
-          # 1 = error
-          # 2 = changes detected
-
+          # Capture Terraform exit code
           if terraform plan \
             "${PLAN_OPTIONS[@]}" \
             > drift-report.txt 2>&1; then
@@ -230,9 +265,7 @@ jobs:
             EXIT_CODE=0
 
           else
-
             EXIT_CODE=$?
-
           fi
 
           echo "exit_code=$EXIT_CODE" >> "$GITHUB_OUTPUT"
@@ -242,11 +275,11 @@ jobs:
           case "$EXIT_CODE" in
 
             0)
-              echo "No infrastructure drift detected"
+              echo "No infrastructure changes detected"
               ;;
 
             2)
-              echo "::warning::Infrastructure drift detected"
+              echo "::warning::Infrastructure differences detected"
               ;;
 
             1)
@@ -282,10 +315,10 @@ jobs:
           else
             case "$DRIFT_EXIT_CODE" in
               0)
-                STATUS="No drift detected"
+                STATUS="No differences detected"
                 ;;
               2)
-                STATUS="Infrastructure drift detected"
+                STATUS="Infrastructure differences detected"
                 ;;
               *)
                 STATUS="Drift detection failed"
@@ -310,6 +343,7 @@ jobs:
             echo ""
             echo "### Execution Result"
             echo ""
+
             echo "**$STATUS**"
             echo ""
 

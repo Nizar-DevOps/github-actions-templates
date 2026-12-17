@@ -3,6 +3,7 @@ name: Terraform Checkov Security
 on:
   workflow_call:
     inputs:
+
       working_directory:
         description: "Terraform directory to scan"
         required: true
@@ -24,6 +25,7 @@ permissions:
   contents: read
 
 jobs:
+
   checkov:
     name: Checkov Security Scan
     runs-on: ubuntu-latest
@@ -40,7 +42,43 @@ jobs:
           persist-credentials: false
 
       # ========================================
-      # 2. SETUP PYTHON
+      # 2. VERIFY SCAN DIRECTORY
+      # ========================================
+
+      - name: Verify Terraform directory
+        shell: bash
+        env:
+          WORKING_DIRECTORY: ${{ inputs.working_directory }}
+        run: |
+          set -euo pipefail
+
+          test -n "$WORKING_DIRECTORY"
+
+          if [[ "$WORKING_DIRECTORY" = /* ]] ||
+             [[ "$WORKING_DIRECTORY" = *".."* ]] ||
+             [[ "$WORKING_DIRECTORY" = *\\* ]]; then
+            echo "::error::Invalid Terraform directory"
+            exit 1
+          fi
+
+          if [ ! -d "$WORKING_DIRECTORY" ]; then
+            echo "::error::Terraform directory not found"
+            exit 1
+          fi
+
+          if ! find "$WORKING_DIRECTORY" \
+            -type f \
+            -name "*.tf" |
+            grep -q .; then
+
+            echo "::error::No Terraform files found"
+            exit 1
+          fi
+
+          echo "Terraform directory verified"
+
+      # ========================================
+      # 3. SETUP PYTHON
       # ========================================
 
       - name: Setup Python
@@ -49,7 +87,7 @@ jobs:
           python-version: "3.12"
 
       # ========================================
-      # 3. INSTALL CHECKOV
+      # 4. INSTALL CHECKOV
       # ========================================
 
       - name: Install Checkov
@@ -63,24 +101,6 @@ jobs:
             "checkov==$CHECKOV_VERSION"
 
           checkov --version
-
-      # ========================================
-      # 4. VALIDATE SCAN DIRECTORY
-      # ========================================
-
-      - name: Verify Terraform directory
-        shell: bash
-        env:
-          WORKING_DIRECTORY: ${{ inputs.working_directory }}
-        run: |
-          set -euo pipefail
-
-          if [ ! -d "$WORKING_DIRECTORY" ]; then
-            echo "::error::Terraform directory not found"
-            exit 1
-          fi
-
-          echo "Terraform directory verified"
 
       # ========================================
       # 5. RUN CHECKOV
@@ -114,11 +134,47 @@ jobs:
           echo "Checkov exit code: $EXIT_CODE"
 
           if [ "$EXIT_CODE" -ne 0 ]; then
-            echo "::warning::Checkov reported security findings or an execution error"
+            echo "::warning::Checkov reported findings or an execution error"
           fi
 
       # ========================================
-      # 6. GENERATE SECURITY SUMMARY
+      # 6. VERIFY CHECKOV REPORT
+      # ========================================
+
+      - name: Verify Checkov report
+        id: report
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          REPORT="checkov-results/report.json"
+
+          if [ ! -s "$REPORT" ]; then
+            echo "valid=false" >> "$GITHUB_OUTPUT"
+            echo "::error::Checkov report missing or empty"
+            exit 0
+          fi
+
+          if ! jq -e '
+            if type == "array" then
+              length > 0 and all(.[]; .summary != null)
+            else
+              type == "object" and .summary != null
+            end
+          ' "$REPORT" > /dev/null; then
+
+            echo "valid=false" >> "$GITHUB_OUTPUT"
+            echo "::error::Invalid Checkov JSON report"
+            exit 0
+          fi
+
+          echo "valid=true" >> "$GITHUB_OUTPUT"
+
+          echo "Checkov report verified"
+
+      # ========================================
+      # 7. GENERATE SECURITY SUMMARY
       # ========================================
 
       - name: Generate Checkov Summary
@@ -127,12 +183,17 @@ jobs:
         env:
           CHECKOV_VERSION: ${{ inputs.checkov_version }}
           CHECKOV_EXIT_CODE: ${{ steps.checkov.outputs.exit_code }}
+          REPORT_VALID: ${{ steps.report.outputs.valid }}
         run: |
           set -euo pipefail
 
           REPORT="checkov-results/report.json"
 
-          if [ -f "$REPORT" ]; then
+          PASSED="N/A"
+          FAILED="N/A"
+          SKIPPED="N/A"
+
+          if [ "$REPORT_VALID" = "true" ]; then
 
             PASSED=$(jq -r '
               if type == "array" then
@@ -158,10 +219,6 @@ jobs:
               end
             ' "$REPORT")
 
-          else
-            PASSED="N/A"
-            FAILED="N/A"
-            SKIPPED="N/A"
           fi
 
           {
@@ -174,11 +231,12 @@ jobs:
             echo "| Failed checks | $FAILED |"
             echo "| Skipped checks | $SKIPPED |"
             echo "| Exit code | ${CHECKOV_EXIT_CODE:-N/A} |"
+            echo "| Report valid | ${REPORT_VALID:-false} |"
             echo "| Commit | $GITHUB_SHA |"
           } >> "$GITHUB_STEP_SUMMARY"
 
       # ========================================
-      # 7. UPLOAD CHECKOV REPORT
+      # 8. UPLOAD CHECKOV REPORT
       # ========================================
 
       - name: Upload Checkov Report
@@ -191,22 +249,32 @@ jobs:
           if-no-files-found: ignore
 
       # ========================================
-      # 8. ENFORCE SECURITY GATE
+      # 9. ENFORCE SECURITY GATE
       # ========================================
 
       - name: Enforce Checkov Security Gate
+        if: always()
         shell: bash
         env:
           CHECKOV_EXIT_CODE: ${{ steps.checkov.outputs.exit_code }}
+          REPORT_VALID: ${{ steps.report.outputs.valid }}
           FAIL_ON_ERROR: ${{ inputs.fail_on_error }}
         run: |
           set -euo pipefail
 
+          # Scanner execution must complete
           if [ -z "$CHECKOV_EXIT_CODE" ]; then
             echo "::error::Checkov did not complete"
             exit 1
           fi
 
+          # A valid report is mandatory
+          if [ "$REPORT_VALID" != "true" ]; then
+            echo "::error::Checkov report is invalid"
+            exit 1
+          fi
+
+          # Enforce security findings policy
           if [ "$CHECKOV_EXIT_CODE" != "0" ]; then
 
             if [ "$FAIL_ON_ERROR" = "true" ]; then
@@ -215,6 +283,9 @@ jobs:
             fi
 
             echo "::warning::Checkov findings accepted by pipeline configuration"
+
           else
+
             echo "Checkov security gate passed"
+
           fi

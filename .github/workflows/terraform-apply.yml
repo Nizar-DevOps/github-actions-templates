@@ -3,13 +3,24 @@ name: Terraform Apply
 on:
   workflow_call:
     inputs:
+
       environment:
         description: "Target environment"
         required: true
         type: string
 
       working_directory:
-        description: "Terraform working directory"
+        description: "Terraform root directory"
+        required: true
+        type: string
+
+      backend_config:
+        description: "Terraform backend configuration file"
+        required: true
+        type: string
+
+      var_file:
+        description: "Terraform variables file"
         required: true
         type: string
 
@@ -46,12 +57,17 @@ permissions:
   actions: read
 
 jobs:
+
   terraform-apply:
-    name: Terraform Apply DEV
+    name: Terraform Apply
     runs-on: ubuntu-latest
 
     environment:
       name: ${{ inputs.environment }}
+
+    concurrency:
+      group: terraform-apply-${{ github.repository }}-${{ inputs.environment }}
+      cancel-in-progress: false
 
     steps:
 
@@ -65,18 +81,22 @@ jobs:
           TARGET_ENV: ${{ inputs.environment }}
           DEPLOY_ACTION: ${{ inputs.deployment_action }}
           WORKING_DIR: ${{ inputs.working_directory }}
+          BACKEND_CONFIG: ${{ inputs.backend_config }}
+          VAR_FILE: ${{ inputs.var_file }}
           PLAN_ARTIFACT: ${{ inputs.plan_artifact }}
         run: |
           set -euo pipefail
 
-          test "$GITHUB_EVENT_NAME" = "workflow_dispatch"
-          test "$GITHUB_REF" = "refs/heads/main"
-          test "$TARGET_ENV" = "DEV"
-          test "$DEPLOY_ACTION" = "PLAN_APPLY"
+          test -n "$TARGET_ENV"
+          test -n "$WORKING_DIR"
+          test -n "$BACKEND_CONFIG"
+          test -n "$VAR_FILE"
+          test -n "$PLAN_ARTIFACT"
 
-          # Restrict to the tested DEV configuration
-          test "$WORKING_DIR" = "terraform"
-          test "$PLAN_ARTIFACT" = "terraform-DEV-plan"
+          if [ "$DEPLOY_ACTION" != "PLAN_APPLY" ]; then
+            echo "::error::Unsupported deployment action"
+            exit 1
+          fi
 
           echo "Deployment context verified"
 
@@ -90,7 +110,41 @@ jobs:
           persist-credentials: false
 
       # ========================================
-      # 3. DOWNLOAD SAVED PLAN
+      # 3. VERIFY TERRAFORM CONFIGURATION
+      # ========================================
+
+      - name: Verify Terraform configuration
+        shell: bash
+        env:
+          WORKING_DIR: ${{ inputs.working_directory }}
+          BACKEND_CONFIG: ${{ inputs.backend_config }}
+          VAR_FILE: ${{ inputs.var_file }}
+        run: |
+          set -euo pipefail
+
+          for path in \
+            "$WORKING_DIR" \
+            "$BACKEND_CONFIG" \
+            "$VAR_FILE"
+          do
+            if [[ "$path" = /* ]] ||
+               [[ "$path" = *".."* ]] ||
+               [[ "$path" = *\\* ]] ||
+               [[ "$path" = *$'\n'* ]]; then
+
+              echo "::error::Invalid Terraform path"
+              exit 1
+            fi
+          done
+
+          test -d "$WORKING_DIR"
+          test -f "$WORKING_DIR/$BACKEND_CONFIG"
+          test -f "$WORKING_DIR/$VAR_FILE"
+
+          echo "Terraform configuration verified"
+
+      # ========================================
+      # 4. DOWNLOAD SAVED PLAN
       # ========================================
 
       - name: Download Terraform Plan
@@ -100,7 +154,7 @@ jobs:
           path: ${{ inputs.working_directory }}
 
       # ========================================
-      # 4. VERIFY SAVED PLAN METADATA
+      # 5. VERIFY SAVED PLAN
       # ========================================
 
       - name: Verify saved plan
@@ -109,33 +163,89 @@ jobs:
         env:
           TARGET_ENV: ${{ inputs.environment }}
           EXPECTED_TF_VERSION: ${{ inputs.terraform_version }}
+          BACKEND_CONFIG: ${{ inputs.backend_config }}
+          VAR_FILE: ${{ inputs.var_file }}
+          WORKING_DIR: ${{ inputs.working_directory }}
+          EXPECTED_SUBSCRIPTION: ${{ vars.AZURE_SUBSCRIPTION_ID }}
         run: |
           set -euo pipefail
 
           # Verify required files
-          test -f tfplan
-          test -f tfplan.sha256
-          test -f plan-commit.txt
-          test -f plan-environment.txt
-          test -f plan-run-id.txt
-          test -f plan-action.txt
-          test -f plan-terraform-version.txt
-          test -f plan-created-at.txt
+          for file in \
+            tfplan \
+            tfplan.sha256 \
+            plan-commit.txt \
+            plan-environment.txt \
+            plan-run-id.txt \
+            plan-action.txt \
+            plan-terraform-version.txt \
+            plan-created-at.txt \
+            plan-backend.txt \
+            plan-var-file.txt \
+            plan-working-directory.txt \
+            plan-subscription.txt \
+            plan-backend-sha256.txt \
+            plan-var-file-sha256.txt
+          do
+            if [ ! -f "$file" ]; then
+              echo "::error::Missing plan file: $file"
+              exit 1
+            fi
+          done
 
-          # Verify checksum
+          # Verify plan integrity
           sha256sum --check tfplan.sha256
 
-          # Verify plan metadata
+          # Verify execution context
           test "$(cat plan-commit.txt)" = "$GITHUB_SHA"
           test "$(cat plan-environment.txt)" = "$TARGET_ENV"
           test "$(cat plan-run-id.txt)" = "$GITHUB_RUN_ID"
           test "$(cat plan-action.txt)" = "PLAN_ONLY"
-          test "$(cat plan-terraform-version.txt)" = "$EXPECTED_TF_VERSION"
+
+          # Verify Terraform version
+          test "$(cat plan-terraform-version.txt)" = \
+            "$EXPECTED_TF_VERSION"
+
+          # Verify working directory
+          test "$(cat plan-working-directory.txt)" = \
+            "$WORKING_DIR"
+
+          # Verify Azure subscription
+          test -n "$EXPECTED_SUBSCRIPTION"
+
+          test "$(cat plan-subscription.txt)" = \
+            "$EXPECTED_SUBSCRIPTION"
+
+          # Verify backend configuration path
+          test "$(cat plan-backend.txt)" = \
+            "$BACKEND_CONFIG"
+
+          # Verify variable file path
+          test "$(cat plan-var-file.txt)" = \
+            "$VAR_FILE"
+
+          # Verify backend checksum
+          ACTUAL_BACKEND_SHA=$(sha256sum "$BACKEND_CONFIG" |
+            awk '{print $1}')
+
+          EXPECTED_BACKEND_SHA=$(cat plan-backend-sha256.txt)
+
+          test "$ACTUAL_BACKEND_SHA" = \
+            "$EXPECTED_BACKEND_SHA"
+
+          # Verify variable file checksum
+          ACTUAL_VAR_SHA=$(sha256sum "$VAR_FILE" |
+            awk '{print $1}')
+
+          EXPECTED_VAR_SHA=$(cat plan-var-file-sha256.txt)
+
+          test "$ACTUAL_VAR_SHA" = \
+            "$EXPECTED_VAR_SHA"
 
           echo "Saved Terraform plan verified"
 
       # ========================================
-      # 5. VERIFY AZURE CONFIGURATION
+      # 6. VERIFY AZURE CONFIGURATION
       # ========================================
 
       - name: Verify Azure configuration
@@ -154,7 +264,7 @@ jobs:
           echo "Azure configuration verified"
 
       # ========================================
-      # 6. AZURE OIDC AUTHENTICATION
+      # 7. AZURE OIDC AUTHENTICATION
       # ========================================
 
       - name: Azure Login
@@ -165,7 +275,7 @@ jobs:
           subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
 
       # ========================================
-      # 7. VERIFY AZURE AUTHENTICATION
+      # 8. VERIFY AZURE AUTHENTICATION
       # ========================================
 
       - name: Verify Azure authentication
@@ -184,20 +294,13 @@ jobs:
             --query tenantId \
             --output tsv)
 
-          if [ "$ACTUAL_SUBSCRIPTION" != "$EXPECTED_SUBSCRIPTION" ]; then
-            echo "::error::Azure subscription mismatch"
-            exit 1
-          fi
+          test "$ACTUAL_SUBSCRIPTION" = "$EXPECTED_SUBSCRIPTION"
+          test "$ACTUAL_TENANT" = "$EXPECTED_TENANT"
 
-          if [ "$ACTUAL_TENANT" != "$EXPECTED_TENANT" ]; then
-            echo "::error::Azure tenant mismatch"
-            exit 1
-          fi
-
-          echo "Azure authentication context verified"
+          echo "Azure authentication verified"
 
       # ========================================
-      # 8. SETUP TERRAFORM
+      # 9. SETUP TERRAFORM
       # ========================================
 
       - name: Setup Terraform
@@ -207,13 +310,15 @@ jobs:
           terraform_wrapper: false
 
       # ========================================
-      # 9. INITIALIZE REMOTE BACKEND
+      # 10. INITIALIZE REMOTE BACKEND
       # ========================================
 
       - name: Terraform Init
         shell: bash
         working-directory: ${{ inputs.working_directory }}
         env:
+          BACKEND_CONFIG: ${{ inputs.backend_config }}
+
           ARM_USE_OIDC: "true"
           ARM_USE_AZUREAD: "true"
           ARM_CLIENT_ID: ${{ vars.AZURE_APPLY_CLIENT_ID }}
@@ -223,13 +328,15 @@ jobs:
           set -euo pipefail
 
           terraform init \
+            -backend-config="$BACKEND_CONFIG" \
+            -reconfigure \
             -input=false \
             -lockfile=readonly
 
           echo "Terraform initialization successful"
 
       # ========================================
-      # 10. VERIFY REMOTE STATE ACCESS
+      # 11. VERIFY TERRAFORM STATE
       # ========================================
 
       - name: Verify Terraform state access
@@ -244,13 +351,12 @@ jobs:
         run: |
           set -euo pipefail
 
-          # Read state without displaying sensitive contents
           terraform state pull > /dev/null
 
           echo "Terraform remote state is accessible"
 
       # ========================================
-      # 11. VERIFY SAVED PLAN ACTIONS
+      # 12. VERIFY TERRAFORM PLAN ACTIONS
       # ========================================
 
       - name: Verify Terraform plan actions
@@ -261,10 +367,9 @@ jobs:
         run: |
           set -euo pipefail
 
-          # Generate temporary JSON for validation
           terraform show -json tfplan > tfplan-review.json
 
-          # Validate supported Terraform actions
+          # Validate supported actions
           jq -e '
             all(
               .resource_changes[]?;
@@ -280,7 +385,7 @@ jobs:
             )
           ' tfplan-review.json > /dev/null
 
-          # Reject deletions and replacements by default
+          # Reject destructive changes by default
           if [ "$ALLOW_DESTROY" != "true" ]; then
 
             jq -e '
@@ -290,16 +395,16 @@ jobs:
               )
             ' tfplan-review.json > /dev/null
 
-            echo "No destructive resource actions detected"
+            echo "No destructive actions detected"
 
           else
-            echo "::warning::Destructive resource actions permitted"
+            echo "::warning::Destructive changes permitted"
           fi
 
           echo "Terraform plan actions verified"
 
       # ========================================
-      # 12. REMOVE TEMPORARY PLAN JSON
+      # 13. CLEAN TEMPORARY JSON
       # ========================================
 
       - name: Remove temporary Terraform plan JSON
@@ -310,7 +415,7 @@ jobs:
           rm -f tfplan-review.json
 
       # ========================================
-      # 13. VERIFY DEPLOYMENT MODE
+      # 14. VERIFY DEPLOYMENT MODE
       # ========================================
 
       - name: Verify deployment mode
@@ -328,7 +433,7 @@ jobs:
           fi
 
       # ========================================
-      # 14. TERRAFORM APPLY
+      # 15. TERRAFORM APPLY
       # ========================================
 
       - name: Terraform Apply
@@ -348,8 +453,10 @@ jobs:
             -input=false \
             tfplan
 
+          echo "Terraform Apply completed successfully"
+
       # ========================================
-      # 15. TERRAFORM OUTPUT
+      # 16. TERRAFORM OUTPUT
       # ========================================
 
       - name: Terraform Output

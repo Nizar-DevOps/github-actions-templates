@@ -34,7 +34,47 @@ jobs:
           persist-credentials: false
 
       # ========================================
-      # 2. SETUP TERRAFORM
+      # 2. VERIFY TERRAFORM DIRECTORY
+      # ========================================
+
+      - name: Verify Terraform directory
+        shell: bash
+        env:
+          WORKING_DIRECTORY: ${{ inputs.working_directory }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "$WORKING_DIRECTORY" ]; then
+            echo "::error::Terraform directory is empty"
+            exit 1
+          fi
+
+          if [[ "$WORKING_DIRECTORY" = /* ]] ||
+             [[ "$WORKING_DIRECTORY" = *".."* ]] ||
+             [[ "$WORKING_DIRECTORY" = *\\* ]]; then
+            echo "::error::Invalid Terraform directory"
+            exit 1
+          fi
+
+          if [ ! -d "$WORKING_DIRECTORY" ]; then
+            echo "::error::Terraform directory not found"
+            exit 1
+          fi
+
+          if ! find "$WORKING_DIRECTORY" \
+            -maxdepth 1 \
+            -type f \
+            -name "*.tf" |
+            grep -q .; then
+
+            echo "::error::No Terraform configuration files found"
+            exit 1
+          fi
+
+          echo "Terraform directory verified"
+
+      # ========================================
+      # 3. SETUP TERRAFORM
       # ========================================
 
       - name: Setup Terraform
@@ -44,23 +84,32 @@ jobs:
           terraform_wrapper: false
 
       # ========================================
-      # 3. VERIFY TERRAFORM VERSION
+      # 4. VERIFY TERRAFORM VERSION
       # ========================================
 
       - name: Verify Terraform version
         shell: bash
+        env:
+          EXPECTED_VERSION: ${{ inputs.terraform_version }}
         run: |
           set -euo pipefail
 
-          terraform version
+          ACTUAL_VERSION=$(terraform version -json |
+            jq -r '.terraform_version')
 
-          echo "Terraform CLI installed successfully"
+          if [ "$ACTUAL_VERSION" != "$EXPECTED_VERSION" ]; then
+            echo "::error::Terraform version mismatch"
+            exit 1
+          fi
+
+          echo "Terraform version verified: $ACTUAL_VERSION"
 
       # ========================================
-      # 4. CHECK TERRAFORM FORMATTING
+      # 5. CHECK TERRAFORM FORMATTING
       # ========================================
 
       - name: Check Terraform formatting
+        id: formatting
         shell: bash
         working-directory: ${{ inputs.working_directory }}
         run: |
@@ -74,10 +123,11 @@ jobs:
           echo "Terraform formatting verified"
 
       # ========================================
-      # 5. INITIALIZE TERRAFORM
+      # 6. INITIALIZE TERRAFORM
       # ========================================
 
       - name: Initialize Terraform
+        id: init
         shell: bash
         working-directory: ${{ inputs.working_directory }}
         run: |
@@ -91,10 +141,11 @@ jobs:
           echo "Terraform initialization successful"
 
       # ========================================
-      # 6. VALIDATE TERRAFORM
+      # 7. VALIDATE TERRAFORM
       # ========================================
 
       - name: Validate Terraform
+        id: validation
         shell: bash
         working-directory: ${{ inputs.working_directory }}
         run: |
@@ -105,7 +156,7 @@ jobs:
           echo "Terraform configuration is valid"
 
       # ========================================
-      # 7. VALIDATION SUMMARY
+      # 8. VALIDATION SUMMARY
       # ========================================
 
       - name: Generate validation summary
@@ -114,7 +165,24 @@ jobs:
         env:
           TERRAFORM_VERSION: ${{ inputs.terraform_version }}
           WORKING_DIRECTORY: ${{ inputs.working_directory }}
+          FORMATTING_RESULT: ${{ steps.formatting.outcome }}
+          INIT_RESULT: ${{ steps.init.outcome }}
+          VALIDATION_RESULT: ${{ steps.validation.outcome }}
         run: |
+          set -euo pipefail
+
+          if [ "$FORMATTING_RESULT" = "success" ] &&
+             [ "$INIT_RESULT" = "success" ] &&
+             [ "$VALIDATION_RESULT" = "success" ]; then
+
+            STATUS="SUCCESS"
+
+          else
+
+            STATUS="FAILED"
+
+          fi
+
           {
             echo "## Terraform Validation"
             echo ""
@@ -125,5 +193,14 @@ jobs:
             echo "| Repository | $GITHUB_REPOSITORY |"
             echo "| Commit | $GITHUB_SHA |"
             echo ""
-            echo "Validation workflow completed."
+            echo "### Validation Results"
+            echo ""
+            echo "| Check | Result |"
+            echo "|---|---|"
+            echo "| Terraform formatting | $FORMATTING_RESULT |"
+            echo "| Terraform initialization | $INIT_RESULT |"
+            echo "| Terraform validation | $VALIDATION_RESULT |"
+            echo ""
+            echo "**Overall status: $STATUS**"
+
           } >> "$GITHUB_STEP_SUMMARY"

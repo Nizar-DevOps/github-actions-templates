@@ -3,8 +3,24 @@ name: Terraform Plan
 on:
   workflow_call:
     inputs:
+
       working_directory:
         description: "Terraform root directory"
+        required: true
+        type: string
+
+      backend_config:
+        description: "Terraform backend configuration file"
+        required: true
+        type: string
+
+      var_file:
+        description: "Terraform variables file"
+        required: true
+        type: string
+
+      environment:
+        description: "Target environment"
         required: true
         type: string
 
@@ -19,12 +35,6 @@ on:
         required: false
         type: string
         default: "terraform-plan"
-
-      environment:
-        description: "Target environment"
-        required: false
-        type: string
-        default: "DEV"
 
       deployment_action:
         description: "Action generating the Terraform plan"
@@ -55,9 +65,13 @@ permissions:
   id-token: write
 
 jobs:
+
   terraform-plan:
     name: Terraform Plan
     runs-on: ubuntu-latest
+
+    environment:
+      name: ${{ inputs.environment }}
 
     steps:
 
@@ -71,25 +85,25 @@ jobs:
           TARGET_ENV: ${{ inputs.environment }}
           DEPLOYMENT_ACTION: ${{ inputs.deployment_action }}
           WORKING_DIRECTORY: ${{ inputs.working_directory }}
+          BACKEND_CONFIG: ${{ inputs.backend_config }}
+          VAR_FILE: ${{ inputs.var_file }}
           SAVE_PLAN: ${{ inputs.save_plan }}
         run: |
           set -euo pipefail
 
-          if [ "$TARGET_ENV" != "DEV" ]; then
-            echo "::error::Only DEV is currently configured"
-            exit 1
-          fi
+          test -n "$TARGET_ENV"
+          test -n "$DEPLOYMENT_ACTION"
+          test -n "$WORKING_DIRECTORY"
+          test -n "$BACKEND_CONFIG"
+          test -n "$VAR_FILE"
 
+          # Restrict deployment action to plan generation
           if [ "$DEPLOYMENT_ACTION" != "PLAN_ONLY" ]; then
             echo "::error::Unsupported deployment action"
             exit 1
           fi
 
-          if [ "$WORKING_DIRECTORY" != "terraform" ]; then
-            echo "::error::Unexpected Terraform directory"
-            exit 1
-          fi
-
+          echo "Terraform Plan request validated"
           echo "Environment: $TARGET_ENV"
           echo "Deployment action: $DEPLOYMENT_ACTION"
           echo "Save plan: $SAVE_PLAN"
@@ -104,25 +118,75 @@ jobs:
           persist-credentials: false
 
       # ========================================
-      # 3. VERIFY TERRAFORM DIRECTORY
+      # 3. VERIFY TERRAFORM CONFIGURATION
       # ========================================
 
-      - name: Verify Terraform directory
+      - name: Verify Terraform configuration
         shell: bash
         env:
           WORKING_DIRECTORY: ${{ inputs.working_directory }}
+          BACKEND_CONFIG: ${{ inputs.backend_config }}
+          VAR_FILE: ${{ inputs.var_file }}
         run: |
           set -euo pipefail
 
-          if [ ! -d "$WORKING_DIRECTORY" ]; then
-            echo "::error::Terraform directory not found"
-            exit 1
-          fi
+          # Validate relative paths
+          for path in \
+            "$WORKING_DIRECTORY" \
+            "$BACKEND_CONFIG" \
+            "$VAR_FILE"
+          do
 
-          echo "Terraform directory verified"
+            if [[ "$path" = /* ]] ||
+               [[ "$path" = *".."* ]] ||
+               [[ "$path" = *\\* ]] ||
+               [[ "$path" = *$'\n'* ]]; then
+
+              echo "::error::Invalid Terraform path"
+              exit 1
+            fi
+
+          done
+
+          # Verify Terraform root directory
+          test -d "$WORKING_DIRECTORY"
+
+          # Verify backend configuration
+          test -f "$WORKING_DIRECTORY/$BACKEND_CONFIG"
+
+          # Verify variables file
+          test -f "$WORKING_DIRECTORY/$VAR_FILE"
+
+          # Verify Terraform configuration exists
+          find "$WORKING_DIRECTORY" \
+            -maxdepth 1 \
+            -name "*.tf" \
+            -type f |
+            grep -q .
+
+          echo "Terraform configuration verified"
 
       # ========================================
-      # 4. AZURE OIDC AUTHENTICATION
+      # 4. VERIFY AZURE CONFIGURATION
+      # ========================================
+
+      - name: Verify Azure configuration
+        shell: bash
+        env:
+          CLIENT_ID: ${{ inputs.azure_client_id }}
+          TENANT_ID: ${{ inputs.azure_tenant_id }}
+          SUBSCRIPTION_ID: ${{ inputs.azure_subscription_id }}
+        run: |
+          set -euo pipefail
+
+          test -n "$CLIENT_ID"
+          test -n "$TENANT_ID"
+          test -n "$SUBSCRIPTION_ID"
+
+          echo "Azure configuration verified"
+
+      # ========================================
+      # 5. AZURE OIDC AUTHENTICATION
       # ========================================
 
       - name: Azure Login
@@ -133,13 +197,14 @@ jobs:
           subscription-id: ${{ inputs.azure_subscription_id }}
 
       # ========================================
-      # 5. VERIFY AZURE SUBSCRIPTION
+      # 6. VERIFY AZURE SUBSCRIPTION
       # ========================================
 
       - name: Verify Azure subscription
         shell: bash
         env:
           EXPECTED_SUBSCRIPTION: ${{ inputs.azure_subscription_id }}
+          EXPECTED_TENANT: ${{ inputs.azure_tenant_id }}
         run: |
           set -euo pipefail
 
@@ -147,15 +212,24 @@ jobs:
             --query id \
             --output tsv)
 
+          ACTUAL_TENANT=$(az account show \
+            --query tenantId \
+            --output tsv)
+
           if [ "$ACTUAL_SUBSCRIPTION" != "$EXPECTED_SUBSCRIPTION" ]; then
             echo "::error::Azure subscription mismatch"
             exit 1
           fi
 
-          echo "Azure subscription verified"
+          if [ "$ACTUAL_TENANT" != "$EXPECTED_TENANT" ]; then
+            echo "::error::Azure tenant mismatch"
+            exit 1
+          fi
+
+          echo "Azure authentication context verified"
 
       # ========================================
-      # 6. SETUP TERRAFORM
+      # 7. SETUP TERRAFORM
       # ========================================
 
       - name: Setup Terraform
@@ -165,13 +239,15 @@ jobs:
           terraform_wrapper: false
 
       # ========================================
-      # 7. TERRAFORM INIT
+      # 8. TERRAFORM INIT
       # ========================================
 
       - name: Terraform Init
         shell: bash
         working-directory: ${{ inputs.working_directory }}
         env:
+          BACKEND_CONFIG: ${{ inputs.backend_config }}
+
           ARM_USE_OIDC: "true"
           ARM_USE_AZUREAD: "true"
           ARM_CLIENT_ID: ${{ inputs.azure_client_id }}
@@ -181,11 +257,15 @@ jobs:
           set -euo pipefail
 
           terraform init \
+            -backend-config="$BACKEND_CONFIG" \
+            -reconfigure \
             -input=false \
             -lockfile=readonly
 
+          echo "Terraform initialization successful"
+
       # ========================================
-      # 8. TERRAFORM PLAN
+      # 9. TERRAFORM PLAN
       # ========================================
 
       - name: Terraform Plan
@@ -193,18 +273,21 @@ jobs:
         shell: bash
         working-directory: ${{ inputs.working_directory }}
         env:
+          VAR_FILE: ${{ inputs.var_file }}
+          SAVE_PLAN: ${{ inputs.save_plan }}
+
           ARM_USE_OIDC: "true"
           ARM_USE_AZUREAD: "true"
           ARM_CLIENT_ID: ${{ inputs.azure_client_id }}
           ARM_TENANT_ID: ${{ inputs.azure_tenant_id }}
           ARM_SUBSCRIPTION_ID: ${{ inputs.azure_subscription_id }}
-          SAVE_PLAN: ${{ inputs.save_plan }}
         run: |
           set -euo pipefail
 
           if [ "$SAVE_PLAN" = "true" ]; then
 
             terraform plan \
+              -var-file="$VAR_FILE" \
               -input=false \
               -lock-timeout=5m \
               -out=tfplan \
@@ -215,6 +298,7 @@ jobs:
           else
 
             terraform plan \
+              -var-file="$VAR_FILE" \
               -input=false \
               -lock-timeout=5m \
               -no-color
@@ -226,7 +310,7 @@ jobs:
           echo "Terraform Plan completed successfully"
 
       # ========================================
-      # 9. GENERATE PLAN METADATA
+      # 10. GENERATE PLAN METADATA
       # ========================================
 
       - name: Prepare Plan Artifact
@@ -236,31 +320,58 @@ jobs:
         env:
           TARGET_ENV: ${{ inputs.environment }}
           DEPLOYMENT_ACTION: ${{ inputs.deployment_action }}
+          BACKEND_CONFIG: ${{ inputs.backend_config }}
+          VAR_FILE: ${{ inputs.var_file }}
+          WORKING_DIRECTORY: ${{ inputs.working_directory }}
+          SUBSCRIPTION_ID: ${{ inputs.azure_subscription_id }}
         run: |
           set -euo pipefail
 
           test -f tfplan
 
-          # Generate checksum
+          # Generate plan checksum
           sha256sum tfplan > tfplan.sha256
 
-          # Generate metadata
-          echo "$GITHUB_SHA" > plan-commit.txt
-          echo "$TARGET_ENV" > plan-environment.txt
-          echo "$GITHUB_RUN_ID" > plan-run-id.txt
-          echo "$DEPLOYMENT_ACTION" > plan-action.txt
+          # Generate execution metadata
+          printf '%s\n' "$GITHUB_SHA" > plan-commit.txt
 
+          printf '%s\n' "$TARGET_ENV" > plan-environment.txt
+
+          printf '%s\n' "$GITHUB_RUN_ID" > plan-run-id.txt
+
+          printf '%s\n' "$DEPLOYMENT_ACTION" > plan-action.txt
+
+          printf '%s\n' "$BACKEND_CONFIG" > plan-backend.txt
+
+          printf '%s\n' "$VAR_FILE" > plan-var-file.txt
+
+          printf '%s\n' "$WORKING_DIRECTORY" > plan-working-directory.txt
+
+          printf '%s\n' "$SUBSCRIPTION_ID" > plan-subscription.txt
+
+          # Record Terraform version
           terraform version -json |
             jq -r '.terraform_version' \
             > plan-terraform-version.txt
 
+          # Record plan creation time
           date -u +"%Y-%m-%dT%H:%M:%SZ" \
             > plan-created-at.txt
+
+          # Record backend configuration checksum
+          sha256sum "$BACKEND_CONFIG" |
+            awk '{print $1}' \
+            > plan-backend-sha256.txt
+
+          # Record variable file checksum
+          sha256sum "$VAR_FILE" |
+            awk '{print $1}' \
+            > plan-var-file-sha256.txt
 
           echo "Terraform plan metadata generated"
 
       # ========================================
-      # 10. GENERATE PLAN SUMMARY
+      # 11. GENERATE PLAN SUMMARY
       # ========================================
 
       - name: Generate Terraform Plan Summary
@@ -269,6 +380,7 @@ jobs:
         env:
           TARGET_ENV: ${{ inputs.environment }}
           TERRAFORM_VERSION: ${{ inputs.terraform_version }}
+          WORKING_DIRECTORY: ${{ inputs.working_directory }}
           SAVE_PLAN: ${{ inputs.save_plan }}
           PLAN_ARTIFACT: ${{ inputs.plan_artifact }}
         run: |
@@ -281,7 +393,7 @@ jobs:
             echo "|---|---|"
             echo "| Environment | $TARGET_ENV |"
             echo "| Terraform version | $TERRAFORM_VERSION |"
-            echo "| Working directory | terraform |"
+            echo "| Working directory | $WORKING_DIRECTORY |"
             echo "| Save plan | $SAVE_PLAN |"
             echo "| Commit | $GITHUB_SHA |"
 
@@ -291,10 +403,11 @@ jobs:
 
             echo ""
             echo "Terraform Plan completed successfully."
+
           } >> "$GITHUB_STEP_SUMMARY"
 
       # ========================================
-      # 11. UPLOAD SAVED PLAN
+      # 12. UPLOAD SAVED PLAN
       # ========================================
 
       - name: Upload Terraform Plan
@@ -312,6 +425,12 @@ jobs:
             ${{ inputs.working_directory }}/plan-action.txt
             ${{ inputs.working_directory }}/plan-terraform-version.txt
             ${{ inputs.working_directory }}/plan-created-at.txt
+            ${{ inputs.working_directory }}/plan-backend.txt
+            ${{ inputs.working_directory }}/plan-var-file.txt
+            ${{ inputs.working_directory }}/plan-working-directory.txt
+            ${{ inputs.working_directory }}/plan-subscription.txt
+            ${{ inputs.working_directory }}/plan-backend-sha256.txt
+            ${{ inputs.working_directory }}/plan-var-file-sha256.txt
 
           retention-days: 1
           if-no-files-found: error

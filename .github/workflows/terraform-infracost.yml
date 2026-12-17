@@ -3,8 +3,14 @@ name: Terraform Infracost
 on:
   workflow_call:
     inputs:
+
       working_directory:
         description: "Terraform directory to analyze"
+        required: true
+        type: string
+
+      var_file:
+        description: "Terraform variables file"
         required: true
         type: string
 
@@ -28,6 +34,7 @@ permissions:
   contents: read
 
 jobs:
+
   infracost:
     name: Infracost Cost Analysis
     runs-on: ubuntu-latest
@@ -44,22 +51,59 @@ jobs:
           persist-credentials: false
 
       # ========================================
-      # 2. VERIFY TERRAFORM DIRECTORY
+      # 2. VERIFY TERRAFORM CONFIGURATION
       # ========================================
 
-      - name: Verify Terraform directory
+      - name: Verify Terraform configuration
         shell: bash
         env:
           WORKING_DIRECTORY: ${{ inputs.working_directory }}
+          VAR_FILE: ${{ inputs.var_file }}
         run: |
           set -euo pipefail
 
+          test -n "$WORKING_DIRECTORY"
+          test -n "$VAR_FILE"
+
+          # Validate relative paths
+          for path in \
+            "$WORKING_DIRECTORY" \
+            "$VAR_FILE"
+          do
+            if [[ "$path" = /* ]] ||
+               [[ "$path" = *".."* ]] ||
+               [[ "$path" = *\\* ]] ||
+               [[ "$path" = *$'\n'* ]]; then
+
+              echo "::error::Invalid Terraform path"
+              exit 1
+            fi
+          done
+
+          # Verify Terraform directory
           if [ ! -d "$WORKING_DIRECTORY" ]; then
             echo "::error::Terraform directory not found"
             exit 1
           fi
 
-          echo "Terraform directory verified"
+          # Verify variable file
+          if [ ! -f "$WORKING_DIRECTORY/$VAR_FILE" ]; then
+            echo "::error::Terraform variable file not found"
+            exit 1
+          fi
+
+          # Verify Terraform configuration exists
+          if ! find "$WORKING_DIRECTORY" \
+            -maxdepth 1 \
+            -type f \
+            -name "*.tf" |
+            grep -q .; then
+
+            echo "::error::No Terraform configuration found"
+            exit 1
+          fi
+
+          echo "Terraform configuration verified"
 
       # ========================================
       # 3. VERIFY INFRACOST API KEY
@@ -77,32 +121,10 @@ jobs:
             exit 1
           fi
 
-          echo "Infracost API key is available"
+          echo "Infracost API key verified"
 
       # ========================================
-      # 4. SETUP INFRACOST
-      # ========================================
-
-      - name: Setup Infracost
-        uses: infracost/actions/setup@v3
-        with:
-          api-key: ${{ secrets.INFRACOST_API_KEY }}
-
-      # ========================================
-      # 5. VERIFY INFRACOST INSTALLATION
-      # ========================================
-
-      - name: Verify Infracost version
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          infracost --version
-
-          echo "Infracost installed successfully"
-
-      # ========================================
-      # 6. VALIDATE CURRENCY
+      # 4. VALIDATE CURRENCY
       # ========================================
 
       - name: Validate currency
@@ -123,6 +145,29 @@ jobs:
           esac
 
       # ========================================
+      # 5. SETUP INFRACOST
+      # ========================================
+
+      - name: Setup Infracost
+        uses: infracost/actions/setup@v3
+        with:
+          api-key: ${{ secrets.INFRACOST_API_KEY }}
+          version: ${{ inputs.infracost_version }}
+
+      # ========================================
+      # 6. VERIFY INFRACOST INSTALLATION
+      # ========================================
+
+      - name: Verify Infracost version
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          infracost --version
+
+          echo "Infracost installed successfully"
+
+      # ========================================
       # 7. ESTIMATE INFRASTRUCTURE COST
       # ========================================
 
@@ -133,13 +178,17 @@ jobs:
           INFRACOST_API_KEY: ${{ secrets.INFRACOST_API_KEY }}
           INFRACOST_CURRENCY: ${{ inputs.currency }}
           WORKING_DIRECTORY: ${{ inputs.working_directory }}
+          VAR_FILE: ${{ inputs.var_file }}
         run: |
           set -euo pipefail
 
           mkdir -p infracost-results
 
+          # Use the selected environment variable file
           infracost breakdown \
             --path "$WORKING_DIRECTORY" \
+            --terraform-var-file \
+              "$WORKING_DIRECTORY/$VAR_FILE" \
             --format json \
             --out-file infracost-results/report.json \
             --show-skipped
@@ -147,7 +196,30 @@ jobs:
           echo "Infracost analysis completed"
 
       # ========================================
-      # 8. GENERATE COST SUMMARY
+      # 8. VERIFY INFRACOST REPORT
+      # ========================================
+
+      - name: Verify Infracost report
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          REPORT="infracost-results/report.json"
+
+          if [ ! -s "$REPORT" ]; then
+            echo "::error::Infracost report missing or empty"
+            exit 1
+          fi
+
+          jq -e '
+            type == "object"
+            and (.projects | type == "array")
+          ' "$REPORT" > /dev/null
+
+          echo "Infracost report verified"
+
+      # ========================================
+      # 9. GENERATE COST SUMMARY
       # ========================================
 
       - name: Generate Infracost Summary
@@ -155,41 +227,65 @@ jobs:
         env:
           INFRACOST_CURRENCY: ${{ inputs.currency }}
           WORKING_DIRECTORY: ${{ inputs.working_directory }}
+          VAR_FILE: ${{ inputs.var_file }}
         run: |
           set -euo pipefail
 
           REPORT="infracost-results/report.json"
 
-          if [ ! -s "$REPORT" ]; then
-            echo "::error::Infracost report is missing"
-            exit 1
-          fi
-
-          jq -e . "$REPORT" > /dev/null
-
           TOTAL_MONTHLY_COST=$(jq -r '
-            .totalMonthlyCost // "0"
+            .totalMonthlyCost // empty
           ' "$REPORT")
 
-          ESTIMATED_COST=$(jq -nr \
-            --arg value "$TOTAL_MONTHLY_COST" \
-            '$value | tonumber | . * 100 | round / 100')
+          if [ -z "$TOTAL_MONTHLY_COST" ]; then
+
+            ESTIMATED_COST="Unavailable"
+
+          else
+
+            ESTIMATED_COST=$(jq -nr \
+              --arg value "$TOTAL_MONTHLY_COST" \
+              '
+                try (
+                  $value |
+                  tonumber |
+                  . * 100 |
+                  round |
+                  . / 100
+                ) catch "Unavailable"
+              ')
+
+          fi
+
+          PROJECT_COUNT=$(jq '
+            .projects | length
+          ' "$REPORT")
 
           {
             echo "## Terraform Infracost Analysis"
             echo ""
+
             echo "| Parameter | Value |"
             echo "|---|---|"
             echo "| Terraform directory | $WORKING_DIRECTORY |"
+            echo "| Variable file | $VAR_FILE |"
             echo "| Currency | $INFRACOST_CURRENCY |"
+            echo "| Projects analyzed | $PROJECT_COUNT |"
             echo "| Estimated monthly cost | $ESTIMATED_COST |"
             echo "| Commit | $GITHUB_SHA |"
+
             echo ""
-            echo "Cost estimation completed successfully."
+            echo "Cost estimation completed."
+
+            if [ "$ESTIMATED_COST" = "Unavailable" ]; then
+              echo ""
+              echo "Warning: Total monthly cost is unavailable."
+            fi
+
           } >> "$GITHUB_STEP_SUMMARY"
 
       # ========================================
-      # 9. UPLOAD COST REPORT
+      # 10. UPLOAD COST REPORT
       # ========================================
 
       - name: Upload Infracost Report
