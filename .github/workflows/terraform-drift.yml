@@ -3,7 +3,6 @@ name: Terraform Drift Detection
 on:
   workflow_call:
     inputs:
-
       working_directory:
         description: "Terraform root directory"
         required: true
@@ -36,24 +35,11 @@ on:
         type: string
         default: "normal"
 
-      azure_client_id:
-        required: true
-        type: string
-
-      azure_tenant_id:
-        required: true
-        type: string
-
-      azure_subscription_id:
-        required: true
-        type: string
-
 permissions:
   contents: read
   id-token: write
 
 jobs:
-
   drift:
     name: Terraform Drift Detection
     runs-on: ubuntu-latest
@@ -64,7 +50,7 @@ jobs:
     steps:
 
       # ========================================
-      # 1. CHECKOUT
+      # 1. CHECKOUT REPOSITORY
       # ========================================
 
       - name: Checkout repository
@@ -88,9 +74,6 @@ jobs:
           set -euo pipefail
 
           test -n "$TARGET_ENV"
-          test -n "$WORKING_DIRECTORY"
-          test -n "$BACKEND_CONFIG"
-          test -n "$VAR_FILE"
 
           case "$DRIFT_MODE" in
             normal|refresh-only)
@@ -102,13 +85,13 @@ jobs:
               ;;
           esac
 
-          # Validate relative paths
           for path in \
             "$WORKING_DIRECTORY" \
             "$BACKEND_CONFIG" \
             "$VAR_FILE"
           do
-            if [[ "$path" = /* ]] ||
+            if [ -z "$path" ] ||
+               [[ "$path" = /* ]] ||
                [[ "$path" = *".."* ]] ||
                [[ "$path" = *\\* ]] ||
                [[ "$path" = *$'\n'* ]]; then
@@ -131,9 +114,9 @@ jobs:
       - name: Verify Azure configuration
         shell: bash
         env:
-          CLIENT_ID: ${{ inputs.azure_client_id }}
-          TENANT_ID: ${{ inputs.azure_tenant_id }}
-          SUBSCRIPTION_ID: ${{ inputs.azure_subscription_id }}
+          CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+          TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+          SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
         run: |
           set -euo pipefail
 
@@ -144,25 +127,25 @@ jobs:
           echo "Azure configuration verified"
 
       # ========================================
-      # 4. AZURE OIDC LOGIN
+      # 4. AZURE OIDC AUTHENTICATION
       # ========================================
 
       - name: Azure Login
         uses: azure/login@v2
         with:
-          client-id: ${{ inputs.azure_client_id }}
-          tenant-id: ${{ inputs.azure_tenant_id }}
-          subscription-id: ${{ inputs.azure_subscription_id }}
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
 
       # ========================================
-      # 5. VERIFY AZURE SUBSCRIPTION
+      # 5. VERIFY AZURE AUTHENTICATION
       # ========================================
 
-      - name: Verify Azure subscription
+      - name: Verify Azure authentication
         shell: bash
         env:
-          EXPECTED_SUBSCRIPTION: ${{ inputs.azure_subscription_id }}
-          EXPECTED_TENANT: ${{ inputs.azure_tenant_id }}
+          EXPECTED_SUBSCRIPTION: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+          EXPECTED_TENANT: ${{ vars.AZURE_TENANT_ID }}
         run: |
           set -euo pipefail
 
@@ -174,17 +157,10 @@ jobs:
             --query tenantId \
             --output tsv)
 
-          if [ "$ACTUAL_SUBSCRIPTION" != "$EXPECTED_SUBSCRIPTION" ]; then
-            echo "::error::Azure subscription mismatch"
-            exit 1
-          fi
+          test "$ACTUAL_SUBSCRIPTION" = "$EXPECTED_SUBSCRIPTION"
+          test "$ACTUAL_TENANT" = "$EXPECTED_TENANT"
 
-          if [ "$ACTUAL_TENANT" != "$EXPECTED_TENANT" ]; then
-            echo "::error::Azure tenant mismatch"
-            exit 1
-          fi
-
-          echo "Azure subscription and tenant verified"
+          echo "Azure authentication verified"
 
       # ========================================
       # 6. SETUP TERRAFORM
@@ -208,9 +184,9 @@ jobs:
 
           ARM_USE_OIDC: "true"
           ARM_USE_AZUREAD: "true"
-          ARM_CLIENT_ID: ${{ inputs.azure_client_id }}
-          ARM_TENANT_ID: ${{ inputs.azure_tenant_id }}
-          ARM_SUBSCRIPTION_ID: ${{ inputs.azure_subscription_id }}
+          ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+          ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+          ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
         run: |
           set -euo pipefail
 
@@ -236,9 +212,9 @@ jobs:
 
           ARM_USE_OIDC: "true"
           ARM_USE_AZUREAD: "true"
-          ARM_CLIENT_ID: ${{ inputs.azure_client_id }}
-          ARM_TENANT_ID: ${{ inputs.azure_tenant_id }}
-          ARM_SUBSCRIPTION_ID: ${{ inputs.azure_subscription_id }}
+          ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+          ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+          ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
         run: |
           set -euo pipefail
 
@@ -257,7 +233,6 @@ jobs:
             PLAN_OPTIONS+=(-refresh-only)
           fi
 
-          # Capture Terraform exit code
           if terraform plan \
             "${PLAN_OPTIONS[@]}" \
             > drift-report.txt 2>&1; then
@@ -270,23 +245,17 @@ jobs:
 
           echo "exit_code=$EXIT_CODE" >> "$GITHUB_OUTPUT"
 
-          echo "Terraform exit code: $EXIT_CODE"
-
           case "$EXIT_CODE" in
-
             0)
-              echo "No infrastructure changes detected"
+              echo "No infrastructure differences detected"
               ;;
-
             2)
               echo "::warning::Infrastructure differences detected"
               ;;
-
             1)
               echo "::error::Terraform drift detection failed"
               exit 1
               ;;
-
             *)
               echo "::error::Unexpected Terraform exit code"
               exit 1
@@ -311,51 +280,27 @@ jobs:
 
           if [ "$DRIFT_STEP_RESULT" != "success" ]; then
             STATUS="Drift detection failed"
-
           else
             case "$DRIFT_EXIT_CODE" in
-              0)
-                STATUS="No differences detected"
-                ;;
-              2)
-                STATUS="Infrastructure differences detected"
-                ;;
-              *)
-                STATUS="Drift detection failed"
-                ;;
+              0) STATUS="No differences detected" ;;
+              2) STATUS="Infrastructure differences detected" ;;
+              *) STATUS="Drift detection failed" ;;
             esac
           fi
 
           {
             echo "## Terraform Drift Detection"
             echo ""
-
             echo "| Parameter | Value |"
             echo "|---|---|"
-
             echo "| Environment | $TARGET_ENV |"
             echo "| Drift mode | $DRIFT_MODE |"
             echo "| Terraform version | $TERRAFORM_VERSION |"
             echo "| Commit | $GITHUB_SHA |"
             echo "| Terraform exit code | ${DRIFT_EXIT_CODE:-N/A} |"
             echo "| Status | $STATUS |"
-
-            echo ""
-            echo "### Execution Result"
-            echo ""
-
-            echo "**$STATUS**"
-            echo ""
-
-            if [ "$DRIFT_EXIT_CODE" = "2" ]; then
-              echo "Infrastructure differences were detected."
-              echo ""
-              echo "Review the drift report before taking action."
-            fi
-
             echo ""
             echo "No Terraform Apply was executed."
-
           } >> "$GITHUB_STEP_SUMMARY"
 
       # ========================================
@@ -367,9 +312,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: terraform-drift-${{ inputs.environment }}-${{ inputs.drift_mode }}
-
           path: |
             ${{ inputs.working_directory }}/drift-report.txt
-
           retention-days: 7
           if-no-files-found: ignore

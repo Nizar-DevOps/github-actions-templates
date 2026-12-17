@@ -45,7 +45,7 @@ on:
         type: string
 
       expected_resources:
-        description: "JSON array of destroy-allowed resources"
+        description: "JSON array of allowed destroy resources"
         required: false
         type: string
         default: "[]"
@@ -56,30 +56,110 @@ on:
         type: boolean
         default: true
 
+    secrets:
+      INFRACOST_API_KEY:
+        required: true
+
 permissions:
   contents: read
   actions: read
   id-token: write
 
 jobs:
+
+  # ========================================
+  # 1. VALIDATE REQUEST
+  # ========================================
+
+  validate-request:
+    name: Validate Deployment Request
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Validate inputs
+        shell: bash
+        env:
+          TARGET_ENV: ${{ inputs.environment }}
+          DEPLOY_ACTION: ${{ inputs.action }}
+          CONFIRMATION: ${{ inputs.confirmation }}
+          WORKING_DIR: ${{ inputs.working_directory }}
+          BACKEND_CONFIG: ${{ inputs.backend_config }}
+          VAR_FILE: ${{ inputs.var_file }}
+        run: |
+          set -euo pipefail
+
+          test -n "$TARGET_ENV"
+          test -n "$WORKING_DIR"
+          test -n "$BACKEND_CONFIG"
+          test -n "$VAR_FILE"
+
+          case "$DEPLOY_ACTION" in
+            PLAN|PLAN_APPLY|PLAN_DESTROY|DESTROY)
+              ;;
+            *)
+              echo "::error::Unsupported deployment action"
+              exit 1
+              ;;
+          esac
+
+          case "$CONFIRMATION" in
+            Yes|No)
+              ;;
+            *)
+              echo "::error::Invalid confirmation value"
+              exit 1
+              ;;
+          esac
+
+          if [[ "$DEPLOY_ACTION" == "PLAN_APPLY" ||
+                "$DEPLOY_ACTION" == "DESTROY" ]]; then
+
+            if [ "$CONFIRMATION" != "Yes" ]; then
+              echo "::error::Deployment requires confirmation Yes"
+              exit 1
+            fi
+          fi
+
+          echo "Deployment request validated"
+
+  # ========================================
+  # 2. TERRAFORM VALIDATION
+  # ========================================
+
   validate:
+    needs: validate-request
+
+    if: >-
+      ${{
+        inputs.action == 'PLAN' ||
+        inputs.action == 'PLAN_APPLY'
+      }}
+
     uses: ./.github/workflows/terraform-validate.yml
+
     with:
       working_directory: ${{ inputs.working_directory }}
       terraform_version: ${{ inputs.terraform_version }}
 
+  # ========================================
+  # 3. CHECKOV SECURITY
+  # ========================================
+
   checkov:
+    needs: validate
+
     uses: ./.github/workflows/terraform-checkov.yml
+
     with:
       working_directory: ${{ inputs.working_directory }}
       fail_on_error: true
 
-  plan:
-    needs:
-      - validate
-      - checkov
+  # ========================================
+  # 4. TERRAFORM PLAN
+  # ========================================
 
-    if: ${{ inputs.action == 'PLAN' || inputs.action == 'PLAN_APPLY' }}
+  plan:
+    needs: checkov
 
     uses: ./.github/workflows/terraform-plan.yml
 
@@ -92,3 +172,256 @@ jobs:
       save_plan: ${{ inputs.action == 'PLAN_APPLY' }}
       plan_artifact: ${{ inputs.plan_artifact }}
       deployment_action: PLAN_ONLY
+
+  # ========================================
+  # 5. INFRACOST
+  # ========================================
+
+  infracost:
+    needs: plan
+
+    uses: ./.github/workflows/terraform-infracost.yml
+
+    with:
+      working_directory: ${{ inputs.working_directory }}
+      var_file: ${{ inputs.var_file }}
+      currency: EUR
+
+    secrets:
+      INFRACOST_API_KEY: ${{ secrets.INFRACOST_API_KEY }}
+
+  # ========================================
+  # 6. TERRAFORM APPLY
+  # ========================================
+
+  apply:
+    needs:
+      - plan
+      - infracost
+
+    if: ${{ inputs.action == 'PLAN_APPLY' }}
+
+    uses: ./.github/workflows/terraform-apply.yml
+
+    with:
+      environment: ${{ inputs.environment }}
+      working_directory: ${{ inputs.working_directory }}
+      backend_config: ${{ inputs.backend_config }}
+      var_file: ${{ inputs.var_file }}
+      terraform_version: ${{ inputs.terraform_version }}
+      plan_artifact: ${{ inputs.plan_artifact }}
+      deployment_action: PLAN_APPLY
+      dry_run: ${{ inputs.dry_run }}
+      allow_destroy: false
+
+  # ========================================
+  # 7. TERRAFORM DESTROY
+  # ========================================
+
+  destroy:
+    needs: validate-request
+
+    if: >-
+      ${{
+        inputs.action == 'PLAN_DESTROY' ||
+        inputs.action == 'DESTROY'
+      }}
+
+    uses: ./.github/workflows/terraform-destroy.yml
+
+    with:
+      environment: ${{ inputs.environment }}
+      working_directory: ${{ inputs.working_directory }}
+      backend_config: ${{ inputs.backend_config }}
+      var_file: ${{ inputs.var_file }}
+      terraform_version: ${{ inputs.terraform_version }}
+      plan_artifact: ${{ inputs.plan_artifact }}
+      expected_resources: ${{ inputs.expected_resources }}
+      execute_destroy: ${{ inputs.action == 'DESTROY' }}
+      confirmation: ${{ inputs.confirmation }}
+      dry_run: ${{ inputs.dry_run }}
+
+  # ========================================
+  # 8. DEPLOYMENT SUMMARY
+  # ========================================
+
+  summary:
+    name: Deployment Summary
+    runs-on: ubuntu-latest
+
+    needs:
+      - validate-request
+      - validate
+      - checkov
+      - plan
+      - infracost
+      - apply
+      - destroy
+
+    if: always()
+
+    steps:
+      - name: Generate summary
+        shell: bash
+        env:
+          TARGET_ENV: ${{ inputs.environment }}
+          DEPLOY_ACTION: ${{ inputs.action }}
+          CONFIRMATION: ${{ inputs.confirmation }}
+          DRY_RUN: ${{ inputs.dry_run }}
+
+          REQUEST_RESULT: ${{ needs.validate-request.result }}
+          VALIDATION_RESULT: ${{ needs.validate.result }}
+          CHECKOV_RESULT: ${{ needs.checkov.result }}
+          PLAN_RESULT: ${{ needs.plan.result }}
+          INFRACOST_RESULT: ${{ needs.infracost.result }}
+          APPLY_RESULT: ${{ needs.apply.result }}
+          DESTROY_RESULT: ${{ needs.destroy.result }}
+
+        run: |
+          set -euo pipefail
+
+          STATUS="SUCCESS"
+          DETAILS=""
+          
+          # ========================================
+          # VERIFY REQUEST VALIDATION
+          # ========================================
+
+          if [ "$REQUEST_RESULT" != "success" ]; then
+            STATUS="FAILED"
+            DETAILS="Deployment request validation failed."
+          else
+
+            # ========================================
+            # VERIFY EXPECTED WORKFLOW RESULTS
+            # ========================================
+
+            case "$DEPLOY_ACTION" in
+
+              PLAN)
+
+                if [ "$VALIDATION_RESULT" != "success" ] ||
+                   [ "$CHECKOV_RESULT" != "success" ] ||
+                   [ "$PLAN_RESULT" != "success" ] ||
+                   [ "$INFRACOST_RESULT" != "success" ]; then
+
+                  STATUS="FAILED"
+                  DETAILS="Terraform Plan pipeline failed."
+
+                else
+                  DETAILS="Terraform Plan completed successfully."
+                fi
+                ;;
+
+              PLAN_APPLY)
+
+                if [ "$VALIDATION_RESULT" != "success" ] ||
+                   [ "$CHECKOV_RESULT" != "success" ] ||
+                   [ "$PLAN_RESULT" != "success" ] ||
+                   [ "$INFRACOST_RESULT" != "success" ] ||
+                   [ "$APPLY_RESULT" != "success" ]; then
+
+                  STATUS="FAILED"
+                  DETAILS="Terraform Apply pipeline failed."
+
+                elif [ "$DRY_RUN" = "true" ]; then
+
+                  DETAILS="Terraform Apply verification completed. No infrastructure changes were applied."
+
+                else
+
+                  DETAILS="Terraform Apply completed successfully."
+
+                fi
+                ;;
+
+              PLAN_DESTROY)
+
+                if [ "$DESTROY_RESULT" != "success" ]; then
+
+                  STATUS="FAILED"
+                  DETAILS="Terraform Destroy Plan failed."
+
+                else
+
+                  DETAILS="Terraform Destroy Plan completed. No infrastructure changes were applied."
+
+                fi
+                ;;
+
+              DESTROY)
+
+                if [ "$DESTROY_RESULT" != "success" ]; then
+
+                  STATUS="FAILED"
+                  DETAILS="Terraform Destroy pipeline failed."
+
+                elif [ "$DRY_RUN" = "true" ]; then
+
+                  DETAILS="Terraform Destroy verification completed. No infrastructure changes were applied."
+
+                else
+
+                  DETAILS="Terraform Destroy completed successfully."
+
+                fi
+                ;;
+
+              *)
+
+                STATUS="FAILED"
+                DETAILS="Unsupported Terraform action."
+                ;;
+
+            esac
+          fi
+
+          # ========================================
+          # GENERATE GITHUB ACTIONS SUMMARY
+          # ========================================
+
+          {
+            echo "## Terraform Deployment Summary"
+            echo ""
+
+            echo "| Parameter | Value |"
+            echo "|---|---|"
+            echo "| Environment | $TARGET_ENV |"
+            echo "| Action | $DEPLOY_ACTION |"
+            echo "| Confirmation | $CONFIRMATION |"
+            echo "| Dry-run | $DRY_RUN |"
+            echo "| Commit | $GITHUB_SHA |"
+            echo ""
+
+            echo "### Workflow Results"
+            echo ""
+
+            echo "| Workflow | Result |"
+            echo "|---|---|"
+            echo "| Request validation | $REQUEST_RESULT |"
+            echo "| Terraform Validation | $VALIDATION_RESULT |"
+            echo "| Checkov | $CHECKOV_RESULT |"
+            echo "| Terraform Plan | $PLAN_RESULT |"
+            echo "| Infracost | $INFRACOST_RESULT |"
+            echo "| Terraform Apply | $APPLY_RESULT |"
+            echo "| Terraform Destroy | $DESTROY_RESULT |"
+            echo ""
+
+            echo "### Execution Result"
+            echo ""
+            echo "**$STATUS**"
+            echo ""
+            echo "$DETAILS"
+
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          # ========================================
+          # ENFORCE FINAL PIPELINE STATUS
+          # ========================================
+
+          if [ "$STATUS" != "SUCCESS" ]; then
+            echo "::error::$DETAILS"
+            exit 1
+          fi
+
+          echo "Terraform orchestration completed successfully"
