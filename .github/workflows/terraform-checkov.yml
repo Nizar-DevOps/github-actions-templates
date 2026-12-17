@@ -3,7 +3,6 @@ name: Terraform Checkov Security
 on:
   workflow_call:
     inputs:
-
       working_directory:
         description: "Terraform directory to scan"
         required: true
@@ -25,7 +24,6 @@ permissions:
   contents: read
 
 jobs:
-
   checkov:
     name: Checkov Security Scan
     runs-on: ubuntu-latest
@@ -42,7 +40,7 @@ jobs:
           persist-credentials: false
 
       # ========================================
-      # 2. VERIFY SCAN DIRECTORY
+      # 2. VERIFY TERRAFORM DIRECTORY
       # ========================================
 
       - name: Verify Terraform directory
@@ -56,7 +54,9 @@ jobs:
 
           if [[ "$WORKING_DIRECTORY" = /* ]] ||
              [[ "$WORKING_DIRECTORY" = *".."* ]] ||
-             [[ "$WORKING_DIRECTORY" = *\\* ]]; then
+             [[ "$WORKING_DIRECTORY" = *\\* ]] ||
+             [[ "$WORKING_DIRECTORY" = *$'\n'* ]]; then
+
             echo "::error::Invalid Terraform directory"
             exit 1
           fi
@@ -102,6 +102,8 @@ jobs:
 
           checkov --version
 
+          echo "Checkov installed successfully"
+
       # ========================================
       # 5. RUN CHECKOV
       # ========================================
@@ -116,14 +118,18 @@ jobs:
 
           mkdir -p checkov-results
 
+          # Capture JSON directly at the expected path.
+          # Keep stderr separate for diagnostics.
+
           set +e
 
           checkov \
             -d "$WORKING_DIRECTORY" \
             --framework terraform \
             --output json \
-            --output-file-path checkov-results/report.json \
-            --compact
+            --compact \
+            > checkov-results/report.json \
+            2> checkov-results/checkov-stderr.log
 
           EXIT_CODE=$?
 
@@ -134,7 +140,7 @@ jobs:
           echo "Checkov exit code: $EXIT_CODE"
 
           if [ "$EXIT_CODE" -ne 0 ]; then
-            echo "::warning::Checkov reported findings or an execution error"
+            echo "::warning::Checkov returned a non-zero exit code"
           fi
 
       # ========================================
@@ -157,10 +163,20 @@ jobs:
           fi
 
           if ! jq -e '
+            def valid_report:
+              type == "object"
+              and (.summary | type == "object")
+              and (.summary.passed | type == "number")
+              and (.summary.failed | type == "number")
+              and (.summary.skipped | type == "number")
+              and (.results | type == "object")
+              and (.results.failed_checks | type == "array")
+              and (.results.parsing_errors | type == "array");
+
             if type == "array" then
-              length > 0 and all(.[]; .summary != null)
+              length > 0 and all(.[]; valid_report)
             else
-              type == "object" and .summary != null
+              valid_report
             end
           ' "$REPORT" > /dev/null; then
 
@@ -192,30 +208,40 @@ jobs:
           PASSED="N/A"
           FAILED="N/A"
           SKIPPED="N/A"
+          PARSING_ERRORS="N/A"
 
           if [ "$REPORT_VALID" = "true" ]; then
 
             PASSED=$(jq -r '
+              [ .[]? ] as $unused |
               if type == "array" then
-                map(.summary.passed // 0) | add // 0
+                map(.summary.passed) | add
               else
-                .summary.passed // 0
+                .summary.passed
               end
             ' "$REPORT")
 
             FAILED=$(jq -r '
               if type == "array" then
-                map(.summary.failed // 0) | add // 0
+                map(.summary.failed) | add
               else
-                .summary.failed // 0
+                .summary.failed
               end
             ' "$REPORT")
 
             SKIPPED=$(jq -r '
               if type == "array" then
-                map(.summary.skipped // 0) | add // 0
+                map(.summary.skipped) | add
               else
-                .summary.skipped // 0
+                .summary.skipped
+              end
+            ' "$REPORT")
+
+            PARSING_ERRORS=$(jq -r '
+              if type == "array" then
+                map(.results.parsing_errors | length) | add
+              else
+                .results.parsing_errors | length
               end
             ' "$REPORT")
 
@@ -230,6 +256,7 @@ jobs:
             echo "| Passed checks | $PASSED |"
             echo "| Failed checks | $FAILED |"
             echo "| Skipped checks | $SKIPPED |"
+            echo "| Parsing errors | $PARSING_ERRORS |"
             echo "| Exit code | ${CHECKOV_EXIT_CODE:-N/A} |"
             echo "| Report valid | ${REPORT_VALID:-false} |"
             echo "| Commit | $GITHUB_SHA |"
@@ -262,30 +289,58 @@ jobs:
         run: |
           set -euo pipefail
 
-          # Scanner execution must complete
           if [ -z "$CHECKOV_EXIT_CODE" ]; then
             echo "::error::Checkov did not complete"
             exit 1
           fi
 
-          # A valid report is mandatory
           if [ "$REPORT_VALID" != "true" ]; then
             echo "::error::Checkov report is invalid"
             exit 1
           fi
 
-          # Enforce security findings policy
-          if [ "$CHECKOV_EXIT_CODE" != "0" ]; then
+          REPORT="checkov-results/report.json"
+
+          FAILED=$(jq -r '
+            if type == "array" then
+              map(.summary.failed) | add
+            else
+              .summary.failed
+            end
+          ' "$REPORT")
+
+          PARSING_ERRORS=$(jq -r '
+            if type == "array" then
+              map(.results.parsing_errors | length) | add
+            else
+              .results.parsing_errors | length
+            end
+          ' "$REPORT")
+
+          # Parsing errors always block the pipeline.
+          if [ "$PARSING_ERRORS" -gt 0 ]; then
+            echo "::error::Checkov parsing errors detected"
+            exit 1
+          fi
+
+          # Non-zero without findings indicates an execution problem.
+          if [ "$CHECKOV_EXIT_CODE" != "0" ] &&
+             [ "$FAILED" -eq 0 ]; then
+
+            echo "::error::Checkov execution failed"
+            exit 1
+          fi
+
+          # Security findings follow the configured policy.
+          if [ "$FAILED" -gt 0 ]; then
 
             if [ "$FAIL_ON_ERROR" = "true" ]; then
               echo "::error::Checkov security gate failed"
               exit 1
             fi
 
-            echo "::warning::Checkov findings accepted by pipeline configuration"
+            echo "::warning::Checkov security findings accepted"
 
           else
-
             echo "Checkov security gate passed"
-
           fi
