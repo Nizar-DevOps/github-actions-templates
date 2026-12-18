@@ -1,0 +1,58 @@
+name: Terraform Module Validate
+
+on:
+  workflow_call:
+    inputs:
+      working_directory:
+        description: "Terraform module directory"
+        required: false
+        type: string
+        default: "."
+
+      terraform_version:
+        description: "Terraform version"
+        required: false
+        type: string
+        default: "1.5.6"
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: Terraform Module Validation
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ inputs.terraform_version }}
+
+      - name: Verify module directory
+        shell: bash
+        env:
+          MODULE_DIR: ${{ inputs.working_directory }}
+        run: |
+          if [[ ! -d "$MODULE_DIR" ]]; then
+            echo "::error::Module directory not found: $MODULE_DIR"
+            exit 1
+          fi
+
+      - name: Terraform Init
+        shell: bash
+        working-directory: ${{ inputs.working_directory }}
+        run: |
+          terraform init \
+            -backend=false \
+            -input=false \
+            -lockfile=update \
+            -no-color
+
+      - name: Terraform Validate
+        shell: bash
+        working-directory: ${{ inputs.working_directory }}
+        run: terraform validate -no-color

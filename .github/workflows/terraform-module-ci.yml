@@ -76,13 +76,13 @@ jobs:
   # 3. TERRAFORM VALIDATE
   # ==========================================
   terraform-validate:
-    name: Terraform Validate
-    uses: ./.github/workflows/terraform-validate.yml
+    name: Terraform Module Validate
+
+    uses: ./.github/workflows/terraform-module-validate.yml
 
     with:
       working_directory: ${{ inputs.working_directory }}
       terraform_version: ${{ inputs.terraform_version }}
-
   # ==========================================
   # 4. TFLINT
   # ==========================================
