@@ -15,6 +15,12 @@ on:
         type: string
         default: "1.5.6"
 
+      allow_empty_scan:
+        description: "Allow modules without applicable Checkov checks"
+        required: false
+        type: boolean
+        default: false
+
 permissions:
   contents: read
 
@@ -30,12 +36,21 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Verify required files
         shell: bash
         env:
           MODULE_DIR: ${{ inputs.working_directory }}
         run: |
+          set -euo pipefail
+
+          if [ ! -d "$MODULE_DIR" ]; then
+            echo "::error::Module directory not found"
+            exit 1
+          fi
+
           cd "$MODULE_DIR"
 
           for file in README.md CHANGELOG.md NOTICE; do
@@ -60,9 +75,13 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
-      - uses: hashicorp/setup-terraform@v3
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
         with:
           terraform_version: ${{ inputs.terraform_version }}
 
@@ -70,10 +89,17 @@ jobs:
         shell: bash
         env:
           MODULE_DIR: ${{ inputs.working_directory }}
-        run: terraform fmt -check -recursive -diff "$MODULE_DIR"
+        run: |
+          set -euo pipefail
+
+          terraform fmt \
+            -check \
+            -recursive \
+            -diff \
+            "$MODULE_DIR"
 
   # ==========================================
-  # 3. TERRAFORM VALIDATE
+  # 3. TERRAFORM MODULE VALIDATION
   # ==========================================
   terraform-validate:
     name: Terraform Module Validate
@@ -83,6 +109,7 @@ jobs:
     with:
       working_directory: ${{ inputs.working_directory }}
       terraform_version: ${{ inputs.terraform_version }}
+
   # ==========================================
   # 4. TFLINT
   # ==========================================
@@ -91,7 +118,10 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Setup TFLint
         uses: terraform-linters/setup-tflint@v4
@@ -101,7 +131,10 @@ jobs:
         env:
           MODULE_DIR: ${{ inputs.working_directory }}
         run: |
+          set -euo pipefail
+
           cd "$MODULE_DIR"
+
           tflint --init
 
       - name: TFLint
@@ -109,18 +142,24 @@ jobs:
         env:
           MODULE_DIR: ${{ inputs.working_directory }}
         run: |
+          set -euo pipefail
+
           cd "$MODULE_DIR"
+
           tflint --format=compact
 
   # ==========================================
-  # 5. CHECKOV
+  # 5. CHECKOV SECURITY
   # ==========================================
   terraform-checkov:
     name: Checkov Security
+
     uses: ./.github/workflows/terraform-checkov.yml
 
     with:
       working_directory: ${{ inputs.working_directory }}
+      allow_empty_scan: ${{ inputs.allow_empty_scan }}
+      fail_on_error: true
 
   # ==========================================
   # 6. SECRET DETECTION
@@ -130,13 +169,17 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Install Gitleaks
         shell: bash
         run: |
+          set -euo pipefail
+
           VERSION="8.24.2"
 
           curl -fsSL \
@@ -144,7 +187,16 @@ jobs:
             -o gitleaks.tar.gz
 
           tar -xzf gitleaks.tar.gz gitleaks
+
           sudo install gitleaks /usr/local/bin/gitleaks
 
+          gitleaks version
+
       - name: Scan Git history
-        run: gitleaks git . --redact --exit-code 1
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          gitleaks git . \
+            --redact \
+            --exit-code 1
