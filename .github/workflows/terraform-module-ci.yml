@@ -1,0 +1,150 @@
+name: Terraform Module CI
+
+on:
+  workflow_call:
+    inputs:
+      working_directory:
+        description: "Terraform module directory"
+        required: false
+        type: string
+        default: "."
+
+      terraform_version:
+        description: "Terraform version"
+        required: false
+        type: string
+        default: "1.5.6"
+
+permissions:
+  contents: read
+
+jobs:
+
+  # ==========================================
+  # 1. REQUIRED FILES
+  # ==========================================
+  required-files:
+    name: Required Files
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Verify required files
+        shell: bash
+        env:
+          MODULE_DIR: ${{ inputs.working_directory }}
+        run: |
+          cd "$MODULE_DIR"
+
+          for file in README.md CHANGELOG.md NOTICE; do
+            if [[ ! -f "$file" ]]; then
+              echo "::error::Missing required file: $file"
+              exit 1
+            fi
+          done
+
+          if [[ ! -f LICENSE && ! -f LICENCE ]]; then
+            echo "::error::Missing LICENSE or LICENCE"
+            exit 1
+          fi
+
+          echo "All required files are present."
+
+  # ==========================================
+  # 2. TERRAFORM FORMAT
+  # ==========================================
+  terraform-fmt:
+    name: Terraform Format
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ inputs.terraform_version }}
+
+      - name: Terraform Format
+        shell: bash
+        env:
+          MODULE_DIR: ${{ inputs.working_directory }}
+        run: terraform fmt -check -recursive -diff "$MODULE_DIR"
+
+  # ==========================================
+  # 3. TERRAFORM VALIDATE
+  # ==========================================
+  terraform-validate:
+    name: Terraform Validate
+    uses: ./.github/workflows/terraform-validate.yml
+
+    with:
+      working_directory: ${{ inputs.working_directory }}
+      terraform_version: ${{ inputs.terraform_version }}
+
+  # ==========================================
+  # 4. TFLINT
+  # ==========================================
+  terraform-tflint:
+    name: Terraform TFLint
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup TFLint
+        uses: terraform-linters/setup-tflint@v4
+
+      - name: TFLint Init
+        shell: bash
+        env:
+          MODULE_DIR: ${{ inputs.working_directory }}
+        run: |
+          cd "$MODULE_DIR"
+          tflint --init
+
+      - name: TFLint
+        shell: bash
+        env:
+          MODULE_DIR: ${{ inputs.working_directory }}
+        run: |
+          cd "$MODULE_DIR"
+          tflint --format=compact
+
+  # ==========================================
+  # 5. CHECKOV
+  # ==========================================
+  terraform-checkov:
+    name: Checkov Security
+    uses: ./.github/workflows/terraform-checkov.yml
+
+    with:
+      working_directory: ${{ inputs.working_directory }}
+
+  # ==========================================
+  # 6. SECRET DETECTION
+  # ==========================================
+  secret-scan:
+    name: Secret Detection
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Gitleaks
+        shell: bash
+        run: |
+          VERSION="8.24.2"
+
+          curl -fsSL \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${VERSION}/gitleaks_${VERSION}_linux_x64.tar.gz" \
+            -o gitleaks.tar.gz
+
+          tar -xzf gitleaks.tar.gz gitleaks
+          sudo install gitleaks /usr/local/bin/gitleaks
+
+      - name: Scan Git history
+        run: gitleaks git . --redact --exit-code 1
