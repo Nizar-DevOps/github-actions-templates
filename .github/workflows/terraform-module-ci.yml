@@ -148,3 +148,14 @@ jobs:
 
       - name: Scan Git history
         run: gitleaks git . --redact --exit-code 1
+  # ==========================================
+  # 7. TERRAFORM DOCUMENTATION
+  # ==========================================
+  terraform-docs:
+    name: Terraform Documentation
+
+    uses: ./.github/workflows/terraform-docs.yml
+
+    with:
+      working_directory: ${{ inputs.working_directory }}
+      terraform_docs_version: "0.20.0"

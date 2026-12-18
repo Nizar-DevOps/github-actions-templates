@@ -1,0 +1,105 @@
+name: Terraform Module Documentation
+
+on:
+  workflow_call:
+    inputs:
+      working_directory:
+        description: "Terraform module directory"
+        required: true
+        type: string
+
+      terraform_docs_version:
+        description: "terraform-docs version"
+        required: false
+        type: string
+        default: "0.20.0"
+
+permissions:
+  contents: read
+
+jobs:
+  terraform-docs:
+    name: Generate Terraform Documentation
+    runs-on: ubuntu-latest
+
+    steps:
+
+      # ========================================
+      # 1. CHECKOUT
+      # ========================================
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # ========================================
+      # 2. VERIFY MODULE
+      # ========================================
+      - name: Verify Terraform module
+        shell: bash
+        env:
+          MODULE_DIR: ${{ inputs.working_directory }}
+        run: |
+          set -euo pipefail
+
+          if [[ ! -d "$MODULE_DIR" ]]; then
+            echo "::error::Module directory not found"
+            exit 1
+          fi
+
+          if ! find "$MODULE_DIR" \
+            -maxdepth 1 \
+            -name "*.tf" \
+            -type f | grep -q .; then
+
+            echo "::error::No Terraform files found"
+            exit 1
+          fi
+
+      # ========================================
+      # 3. INSTALL TERRAFORM-DOCS
+      # ========================================
+      - name: Install terraform-docs
+        shell: bash
+        env:
+          VERSION: ${{ inputs.terraform_docs_version }}
+        run: |
+          set -euo pipefail
+
+          curl -fsSL \
+            "https://github.com/terraform-docs/terraform-docs/releases/download/v${VERSION}/terraform-docs-v${VERSION}-linux-amd64.tar.gz" \
+            -o terraform-docs.tar.gz
+
+          tar -xzf terraform-docs.tar.gz terraform-docs
+
+          sudo install terraform-docs /usr/local/bin/terraform-docs
+
+          terraform-docs --version
+
+      # ========================================
+      # 4. GENERATE DOCUMENTATION
+      # ========================================
+      - name: Generate Terraform documentation
+        shell: bash
+        env:
+          MODULE_DIR: ${{ inputs.working_directory }}
+        run: |
+          set -euo pipefail
+
+          mkdir -p terraform-docs-output
+
+          terraform-docs markdown table "$MODULE_DIR" \
+            > terraform-docs-output/README.md
+
+          echo "Terraform documentation generated"
+
+      # ========================================
+      # 5. UPLOAD DOCUMENTATION
+      # ========================================
+      - name: Upload Terraform documentation
+        uses: actions/upload-artifact@v4
+        with:
+          name: terraform-docs-${{ github.job }}
+          path: terraform-docs-output/README.md
+          retention-days: 7
+          if-no-files-found: error
