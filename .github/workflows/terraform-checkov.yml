@@ -33,7 +33,6 @@ jobs:
       # ========================================
       # 1. CHECKOUT REPOSITORY
       # ========================================
-
       - name: Checkout application repository
         uses: actions/checkout@v4
         with:
@@ -42,7 +41,6 @@ jobs:
       # ========================================
       # 2. VERIFY TERRAFORM DIRECTORY
       # ========================================
-
       - name: Verify Terraform directory
         shell: bash
         env:
@@ -68,8 +66,7 @@ jobs:
 
           if ! find "$WORKING_DIRECTORY" \
             -type f \
-            -name "*.tf" |
-            grep -q .; then
+            -name "*.tf" | grep -q .; then
 
             echo "::error::No Terraform files found"
             exit 1
@@ -80,7 +77,6 @@ jobs:
       # ========================================
       # 3. SETUP PYTHON
       # ========================================
-
       - name: Setup Python
         uses: actions/setup-python@v5
         with:
@@ -89,7 +85,6 @@ jobs:
       # ========================================
       # 4. INSTALL CHECKOV
       # ========================================
-
       - name: Install Checkov
         shell: bash
         env:
@@ -107,7 +102,6 @@ jobs:
       # ========================================
       # 5. RUN CHECKOV
       # ========================================
-
       - name: Run Checkov
         id: checkov
         shell: bash
@@ -117,9 +111,6 @@ jobs:
           set -euo pipefail
 
           mkdir -p checkov-results
-
-          # Capture JSON directly at the expected path.
-          # Keep stderr separate for diagnostics.
 
           set +e
 
@@ -146,7 +137,6 @@ jobs:
       # ========================================
       # 6. VERIFY CHECKOV REPORT
       # ========================================
-
       - name: Verify Checkov report
         id: report
         if: always()
@@ -156,12 +146,22 @@ jobs:
 
           REPORT="checkov-results/report.json"
 
+          echo "Checking Checkov report..."
+
           if [ ! -s "$REPORT" ]; then
             echo "valid=false" >> "$GITHUB_OUTPUT"
             echo "::error::Checkov report missing or empty"
             exit 0
           fi
 
+          # Verify JSON syntax
+          if ! jq empty "$REPORT"; then
+            echo "valid=false" >> "$GITHUB_OUTPUT"
+            echo "::error::Invalid JSON syntax"
+            exit 0
+          fi
+
+          # Verify JSON structure
           if ! jq -e '
             def valid_report:
               type == "object"
@@ -170,8 +170,7 @@ jobs:
               and (.summary.failed | type == "number")
               and (.summary.skipped | type == "number")
               and (.results | type == "object")
-              and (.results.failed_checks | type == "array")
-              and (.results.parsing_errors | type == "array");
+              and (.results.failed_checks | type == "array");
 
             if type == "array" then
               length > 0 and all(.[]; valid_report)
@@ -181,18 +180,17 @@ jobs:
           ' "$REPORT" > /dev/null; then
 
             echo "valid=false" >> "$GITHUB_OUTPUT"
-            echo "::error::Invalid Checkov JSON report"
+            echo "::error::Invalid Checkov report structure"
             exit 0
           fi
 
           echo "valid=true" >> "$GITHUB_OUTPUT"
 
-          echo "Checkov report verified"
+          echo "Checkov JSON report verified"
 
       # ========================================
       # 7. GENERATE SECURITY SUMMARY
       # ========================================
-
       - name: Generate Checkov Summary
         if: always()
         shell: bash
@@ -213,7 +211,6 @@ jobs:
           if [ "$REPORT_VALID" = "true" ]; then
 
             PASSED=$(jq -r '
-              [ .[]? ] as $unused |
               if type == "array" then
                 map(.summary.passed) | add
               else
@@ -238,10 +235,19 @@ jobs:
             ' "$REPORT")
 
             PARSING_ERRORS=$(jq -r '
+              def count_errors:
+                if (.results.parsing_errors | type) == "array" then
+                  .results.parsing_errors | length
+                elif (.summary.parsing_errors | type) == "number" then
+                  .summary.parsing_errors
+                else
+                  0
+                end;
+
               if type == "array" then
-                map(.results.parsing_errors | length) | add
+                map(count_errors) | add
               else
-                .results.parsing_errors | length
+                count_errors
               end
             ' "$REPORT")
 
@@ -265,20 +271,20 @@ jobs:
       # ========================================
       # 8. UPLOAD CHECKOV REPORT
       # ========================================
-
       - name: Upload Checkov Report
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: terraform-checkov-report
-          path: checkov-results/report.json
+          path: |
+            checkov-results/report.json
+            checkov-results/checkov-stderr.log
           retention-days: 7
-          if-no-files-found: ignore
+          if-no-files-found: warn
 
       # ========================================
       # 9. ENFORCE SECURITY GATE
       # ========================================
-
       - name: Enforce Checkov Security Gate
         if: always()
         shell: bash
@@ -310,20 +316,29 @@ jobs:
           ' "$REPORT")
 
           PARSING_ERRORS=$(jq -r '
+            def count_errors:
+              if (.results.parsing_errors | type) == "array" then
+                .results.parsing_errors | length
+              elif (.summary.parsing_errors | type) == "number" then
+                .summary.parsing_errors
+              else
+                0
+              end;
+
             if type == "array" then
-              map(.results.parsing_errors | length) | add
+              map(count_errors) | add
             else
-              .results.parsing_errors | length
+              count_errors
             end
           ' "$REPORT")
 
-          # Parsing errors always block the pipeline.
+          # Parsing errors always block the pipeline
           if [ "$PARSING_ERRORS" -gt 0 ]; then
             echo "::error::Checkov parsing errors detected"
             exit 1
           fi
 
-          # Non-zero without findings indicates an execution problem.
+          # Execution errors must not be ignored
           if [ "$CHECKOV_EXIT_CODE" != "0" ] &&
              [ "$FAILED" -eq 0 ]; then
 
@@ -331,7 +346,7 @@ jobs:
             exit 1
           fi
 
-          # Security findings follow the configured policy.
+          # Security findings
           if [ "$FAILED" -gt 0 ]; then
 
             if [ "$FAIL_ON_ERROR" = "true" ]; then
