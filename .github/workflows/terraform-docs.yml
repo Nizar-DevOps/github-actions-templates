@@ -76,23 +76,49 @@ jobs:
 
           terraform-docs --version
 
+            # ========================================
+      # 4. VERIFY TERRAFORM DOCUMENTATION
       # ========================================
-      # 4. GENERATE DOCUMENTATION
-      # ========================================
-      - name: Generate Terraform documentation
+      - name: Verify Terraform documentation
         shell: bash
         env:
           MODULE_DIR: ${{ inputs.working_directory }}
         run: |
           set -euo pipefail
 
-          mkdir -p terraform-docs-output
+          README="$MODULE_DIR/README.md"
 
-          terraform-docs markdown table "$MODULE_DIR" \
-            > terraform-docs-output/README.md
+          if [ ! -f "$README" ]; then
+            echo "::error::README.md not found"
+            exit 1
+          fi
 
-          echo "Terraform documentation generated"
+          if ! grep -q '<!-- BEGIN_TF_DOCS -->' "$README"; then
+            echo "::error::Missing BEGIN_TF_DOCS marker"
+            exit 1
+          fi
 
+          if ! grep -q '<!-- END_TF_DOCS -->' "$README"; then
+            echo "::error::Missing END_TF_DOCS marker"
+            exit 1
+          fi
+
+          cp "$README" /tmp/terraform-readme-before.md
+
+          terraform-docs markdown table \
+            --output-file README.md \
+            --output-mode inject \
+            "$MODULE_DIR"
+
+          if ! diff -u \
+            /tmp/terraform-readme-before.md \
+            "$README"; then
+
+            echo "::error::Terraform documentation is outdated"
+            exit 1
+          fi
+
+          echo "Terraform documentation is up to date"
       # ========================================
       # 5. UPLOAD DOCUMENTATION
       # ========================================
