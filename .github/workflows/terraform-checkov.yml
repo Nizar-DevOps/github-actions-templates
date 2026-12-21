@@ -15,10 +15,16 @@ on:
         default: "3.4.15"
 
       fail_on_error:
-        description: "Fail pipeline when security checks fail"
+        description: "Fail when security checks fail"
         required: false
         type: boolean
         default: true
+
+      allow_empty_scan:
+        description: "Explicitly allow scans with no applicable Checkov checks"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -33,7 +39,6 @@ jobs:
       # ========================================
       # 1. CHECKOUT REPOSITORY
       # ========================================
-
       - name: Checkout application repository
         uses: actions/checkout@v4
         with:
@@ -42,7 +47,6 @@ jobs:
       # ========================================
       # 2. VERIFY TERRAFORM DIRECTORY
       # ========================================
-
       - name: Verify Terraform directory
         shell: bash
         env:
@@ -50,7 +54,10 @@ jobs:
         run: |
           set -euo pipefail
 
-          test -n "$WORKING_DIRECTORY"
+          if [ -z "$WORKING_DIRECTORY" ]; then
+            echo "::error::Terraform directory is empty"
+            exit 1
+          fi
 
           if [[ "$WORKING_DIRECTORY" = /* ]] ||
              [[ "$WORKING_DIRECTORY" = *".."* ]] ||
@@ -68,8 +75,7 @@ jobs:
 
           if ! find "$WORKING_DIRECTORY" \
             -type f \
-            -name "*.tf" |
-            grep -q .; then
+            -name "*.tf" | grep -q .; then
 
             echo "::error::No Terraform files found"
             exit 1
@@ -80,7 +86,6 @@ jobs:
       # ========================================
       # 3. SETUP PYTHON
       # ========================================
-
       - name: Setup Python
         uses: actions/setup-python@v5
         with:
@@ -89,7 +94,6 @@ jobs:
       # ========================================
       # 4. INSTALL CHECKOV
       # ========================================
-
       - name: Install Checkov
         shell: bash
         env:
@@ -102,12 +106,9 @@ jobs:
 
           checkov --version
 
-          echo "Checkov installed successfully"
-
       # ========================================
       # 5. RUN CHECKOV
       # ========================================
-
       - name: Run Checkov
         id: checkov
         shell: bash
@@ -118,8 +119,7 @@ jobs:
 
           mkdir -p checkov-results
 
-          # Capture JSON directly at the expected path.
-          # Keep stderr separate for diagnostics.
+          echo "Scanning Terraform directory: $WORKING_DIRECTORY"
 
           set +e
 
@@ -127,7 +127,6 @@ jobs:
             -d "$WORKING_DIRECTORY" \
             --framework terraform \
             --output json \
-            --compact \
             > checkov-results/report.json \
             2> checkov-results/checkov-stderr.log
 
@@ -146,7 +145,6 @@ jobs:
       # ========================================
       # 6. VERIFY CHECKOV REPORT
       # ========================================
-
       - name: Verify Checkov report
         id: report
         if: always()
@@ -162,26 +160,52 @@ jobs:
             exit 0
           fi
 
+          if ! jq -e -s 'length == 1' "$REPORT" \
+            > /dev/null 2>&1; then
+
+            echo "valid=false" >> "$GITHUB_OUTPUT"
+            echo "::error::Invalid JSON"
+            exit 0
+          fi
+
           if ! jq -e '
-            def valid_report:
+            def nonnegative:
+              type == "number" and . >= 0 and . == floor;
+
+            def normal_report:
               type == "object"
               and (.summary | type == "object")
-              and (.summary.passed | type == "number")
-              and (.summary.failed | type == "number")
-              and (.summary.skipped | type == "number")
+              and (.summary.passed | nonnegative)
+              and (.summary.failed | nonnegative)
+              and (.summary.skipped | nonnegative)
               and (.results | type == "object")
               and (.results.failed_checks | type == "array")
-              and (.results.parsing_errors | type == "array");
+              and (.results.passed_checks | type == "array")
+              and (
+                (.results.parsing_errors | type) == "array"
+                or (.summary.parsing_errors | nonnegative)
+              );
+
+            def empty_report:
+              type == "object"
+              and (.passed == 0)
+              and (.failed == 0)
+              and (.skipped == 0)
+              and (.parsing_errors == 0)
+              and (.resource_count == 0)
+              and (.checkov_version | type == "string")
+              and (.summary == null)
+              and (.results == null);
 
             if type == "array" then
-              length > 0 and all(.[]; valid_report)
+              length > 0 and all(.[]; normal_report)
             else
-              valid_report
+              normal_report or empty_report
             end
           ' "$REPORT" > /dev/null; then
 
             echo "valid=false" >> "$GITHUB_OUTPUT"
-            echo "::error::Invalid Checkov JSON report"
+            echo "::error::Invalid Checkov report structure"
             exit 0
           fi
 
@@ -190,9 +214,87 @@ jobs:
           echo "Checkov report verified"
 
       # ========================================
-      # 7. GENERATE SECURITY SUMMARY
+      # 7. EXTRACT CHECKOV RESULTS
       # ========================================
+      - name: Extract Checkov Results
+        id: results
+        if: always()
+        shell: bash
+        env:
+          REPORT_VALID: ${{ steps.report.outputs.valid }}
+        run: |
+          set -euo pipefail
 
+          REPORT="checkov-results/report.json"
+
+          if [ "$REPORT_VALID" != "true" ]; then
+            echo "status=invalid" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          EMPTY_SCAN=$(jq -r '
+            if type == "object"
+               and .summary == null
+               and .results == null
+               and .resource_count == 0
+               and .passed == 0
+               and .failed == 0
+               and .skipped == 0
+               and .parsing_errors == 0
+            then "true"
+            else "false"
+            end
+          ' "$REPORT")
+
+          if [ "$EMPTY_SCAN" = "true" ]; then
+
+            echo "status=empty" >> "$GITHUB_OUTPUT"
+            echo "passed=0" >> "$GITHUB_OUTPUT"
+            echo "failed=0" >> "$GITHUB_OUTPUT"
+            echo "skipped=0" >> "$GITHUB_OUTPUT"
+            echo "parsing_errors=0" >> "$GITHUB_OUTPUT"
+            echo "resource_count=0" >> "$GITHUB_OUTPUT"
+
+            echo "::warning::No applicable Checkov checks"
+
+            exit 0
+          fi
+
+          RESULTS=$(jq -r '
+            def stats:
+              [
+                .summary.passed,
+                .summary.failed,
+                .summary.skipped,
+                (
+                  if (.results.parsing_errors | type) == "array"
+                  then (.results.parsing_errors | length)
+                  else (.summary.parsing_errors // 0)
+                  end
+                ),
+                (.summary.resource_count // 0)
+              ];
+
+            (if type == "array" then . else [.] end)
+            | map(stats)
+            | transpose
+            | map(add)
+            | @tsv
+          ' "$REPORT")
+
+          IFS=$'\t' read -r PASSED FAILED SKIPPED PARSING_ERRORS RESOURCE_COUNT \
+            <<< "$RESULTS"
+
+          echo "status=normal" >> "$GITHUB_OUTPUT"
+          echo "passed=$PASSED" >> "$GITHUB_OUTPUT"
+          echo "failed=$FAILED" >> "$GITHUB_OUTPUT"
+          echo "skipped=$SKIPPED" >> "$GITHUB_OUTPUT"
+          echo "parsing_errors=$PARSING_ERRORS" >> "$GITHUB_OUTPUT"
+          echo "resource_count=$RESOURCE_COUNT" >> "$GITHUB_OUTPUT"
+
+      # ========================================
+      # 8. GENERATE SECURITY SUMMARY
+      # ========================================
       - name: Generate Checkov Summary
         if: always()
         shell: bash
@@ -200,52 +302,15 @@ jobs:
           CHECKOV_VERSION: ${{ inputs.checkov_version }}
           CHECKOV_EXIT_CODE: ${{ steps.checkov.outputs.exit_code }}
           REPORT_VALID: ${{ steps.report.outputs.valid }}
+          SCAN_STATUS: ${{ steps.results.outputs.status }}
+          PASSED: ${{ steps.results.outputs.passed }}
+          FAILED: ${{ steps.results.outputs.failed }}
+          SKIPPED: ${{ steps.results.outputs.skipped }}
+          PARSING_ERRORS: ${{ steps.results.outputs.parsing_errors }}
+          RESOURCE_COUNT: ${{ steps.results.outputs.resource_count }}
+          ALLOW_EMPTY_SCAN: ${{ inputs.allow_empty_scan }}
         run: |
           set -euo pipefail
-
-          REPORT="checkov-results/report.json"
-
-          PASSED="N/A"
-          FAILED="N/A"
-          SKIPPED="N/A"
-          PARSING_ERRORS="N/A"
-
-          if [ "$REPORT_VALID" = "true" ]; then
-
-            PASSED=$(jq -r '
-              [ .[]? ] as $unused |
-              if type == "array" then
-                map(.summary.passed) | add
-              else
-                .summary.passed
-              end
-            ' "$REPORT")
-
-            FAILED=$(jq -r '
-              if type == "array" then
-                map(.summary.failed) | add
-              else
-                .summary.failed
-              end
-            ' "$REPORT")
-
-            SKIPPED=$(jq -r '
-              if type == "array" then
-                map(.summary.skipped) | add
-              else
-                .summary.skipped
-              end
-            ' "$REPORT")
-
-            PARSING_ERRORS=$(jq -r '
-              if type == "array" then
-                map(.results.parsing_errors | length) | add
-              else
-                .results.parsing_errors | length
-              end
-            ' "$REPORT")
-
-          fi
 
           {
             echo "## Terraform Checkov Security"
@@ -253,38 +318,56 @@ jobs:
             echo "| Parameter | Value |"
             echo "|---|---|"
             echo "| Checkov version | $CHECKOV_VERSION |"
-            echo "| Passed checks | $PASSED |"
-            echo "| Failed checks | $FAILED |"
-            echo "| Skipped checks | $SKIPPED |"
-            echo "| Parsing errors | $PARSING_ERRORS |"
+            echo "| Passed checks | ${PASSED:-N/A} |"
+            echo "| Failed checks | ${FAILED:-N/A} |"
+            echo "| Skipped checks | ${SKIPPED:-N/A} |"
+            echo "| Parsing errors | ${PARSING_ERRORS:-N/A} |"
+            echo "| Resource count | ${RESOURCE_COUNT:-N/A} |"
             echo "| Exit code | ${CHECKOV_EXIT_CODE:-N/A} |"
             echo "| Report valid | ${REPORT_VALID:-false} |"
+            echo "| Scan status | ${SCAN_STATUS:-unknown} |"
+            echo "| Allow empty scan | $ALLOW_EMPTY_SCAN |"
             echo "| Commit | $GITHUB_SHA |"
           } >> "$GITHUB_STEP_SUMMARY"
 
-      # ========================================
-      # 8. UPLOAD CHECKOV REPORT
-      # ========================================
+          if [ "$SCAN_STATUS" = "empty" ]; then
+            {
+              echo ""
+              echo "### Security Coverage Warning"
+              echo ""
+              echo "No applicable Checkov security checks were executed."
+              echo ""
+              echo "This does not mean the Terraform resources are secure."
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
 
+      # ========================================
+      # 9. UPLOAD CHECKOV REPORT
+      # ========================================
       - name: Upload Checkov Report
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: terraform-checkov-report
-          path: checkov-results/report.json
+          path: |
+            checkov-results/report.json
+            checkov-results/checkov-stderr.log
           retention-days: 7
-          if-no-files-found: ignore
+          if-no-files-found: warn
 
       # ========================================
-      # 9. ENFORCE SECURITY GATE
+      # 10. ENFORCE SECURITY GATE
       # ========================================
-
       - name: Enforce Checkov Security Gate
         if: always()
         shell: bash
         env:
           CHECKOV_EXIT_CODE: ${{ steps.checkov.outputs.exit_code }}
           REPORT_VALID: ${{ steps.report.outputs.valid }}
+          SCAN_STATUS: ${{ steps.results.outputs.status }}
+          FAILED: ${{ steps.results.outputs.failed }}
+          PARSING_ERRORS: ${{ steps.results.outputs.parsing_errors }}
+          ALLOW_EMPTY_SCAN: ${{ inputs.allow_empty_scan }}
           FAIL_ON_ERROR: ${{ inputs.fail_on_error }}
         run: |
           set -euo pipefail
@@ -299,31 +382,40 @@ jobs:
             exit 1
           fi
 
-          REPORT="checkov-results/report.json"
+          if [ -z "$PARSING_ERRORS" ] ||
+             [ "$PARSING_ERRORS" -gt 0 ]; then
 
-          FAILED=$(jq -r '
-            if type == "array" then
-              map(.summary.failed) | add
-            else
-              .summary.failed
-            end
-          ' "$REPORT")
-
-          PARSING_ERRORS=$(jq -r '
-            if type == "array" then
-              map(.results.parsing_errors | length) | add
-            else
-              .results.parsing_errors | length
-            end
-          ' "$REPORT")
-
-          # Parsing errors always block the pipeline.
-          if [ "$PARSING_ERRORS" -gt 0 ]; then
             echo "::error::Checkov parsing errors detected"
             exit 1
           fi
 
-          # Non-zero without findings indicates an execution problem.
+          # ====================================
+          # EMPTY SCAN POLICY
+          # ====================================
+          if [ "$SCAN_STATUS" = "empty" ]; then
+
+            if [ "$CHECKOV_EXIT_CODE" != "0" ]; then
+              echo "::error::Checkov execution failed"
+              exit 1
+            fi
+
+            if [ "$ALLOW_EMPTY_SCAN" != "true" ]; then
+              echo "::error::Empty Checkov scan not authorized"
+              exit 1
+            fi
+
+            echo "::warning::Empty Checkov scan explicitly accepted"
+            exit 0
+          fi
+
+          # ====================================
+          # NORMAL SCAN
+          # ====================================
+          if [ "$SCAN_STATUS" != "normal" ]; then
+            echo "::error::Unknown Checkov scan status"
+            exit 1
+          fi
+
           if [ "$CHECKOV_EXIT_CODE" != "0" ] &&
              [ "$FAILED" -eq 0 ]; then
 
@@ -331,7 +423,9 @@ jobs:
             exit 1
           fi
 
-          # Security findings follow the configured policy.
+          # ====================================
+          # SECURITY FINDINGS
+          # ====================================
           if [ "$FAILED" -gt 0 ]; then
 
             if [ "$FAIL_ON_ERROR" = "true" ]; then
