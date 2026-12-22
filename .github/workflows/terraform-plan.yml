@@ -47,6 +47,19 @@ on:
         type: string
         default: "1.14.0"
 
+      private_modules:
+        description: "Enable private Terraform module authentication"
+        required: false
+        type: boolean
+        default: false
+
+    secrets:
+      MODULES_APP_ID:
+        required: false
+
+      MODULES_APP_PRIVATE_KEY:
+        required: false
+
 permissions:
   contents: read
   id-token: write
@@ -64,7 +77,6 @@ jobs:
       # ========================================
       # 1. VALIDATE PLAN REQUEST
       # ========================================
-
       - name: Validate Plan Request
         shell: bash
         env:
@@ -97,7 +109,6 @@ jobs:
       # ========================================
       # 2. CHECKOUT REPOSITORY
       # ========================================
-
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
@@ -106,7 +117,6 @@ jobs:
       # ========================================
       # 3. VERIFY TERRAFORM CONFIGURATION
       # ========================================
-
       - name: Verify Terraform configuration
         shell: bash
         env:
@@ -116,7 +126,6 @@ jobs:
         run: |
           set -euo pipefail
 
-          # Validate relative paths
           for path in \
             "$WORKING_DIRECTORY" \
             "$BACKEND_CONFIG" \
@@ -133,30 +142,25 @@ jobs:
             fi
           done
 
-          # Verify Terraform root
           if [ ! -d "$WORKING_DIRECTORY" ]; then
             echo "::error::Terraform directory not found"
             exit 1
           fi
 
-          # Verify backend configuration
           if [ ! -f "$WORKING_DIRECTORY/$BACKEND_CONFIG" ]; then
             echo "::error::Backend configuration not found"
             exit 1
           fi
 
-          # Verify variable file
           if [ ! -f "$WORKING_DIRECTORY/$VAR_FILE" ]; then
             echo "::error::Terraform variable file not found"
             exit 1
           fi
 
-          # Verify Terraform configuration exists
           if ! find "$WORKING_DIRECTORY" \
             -maxdepth 1 \
             -type f \
-            -name "*.tf" |
-            grep -q .; then
+            -name "*.tf" | grep -q .; then
 
             echo "::error::No Terraform configuration files found"
             exit 1
@@ -167,7 +171,6 @@ jobs:
       # ========================================
       # 4. VERIFY AZURE CONFIGURATION
       # ========================================
-
       - name: Verify Azure configuration
         shell: bash
         env:
@@ -197,7 +200,6 @@ jobs:
       # ========================================
       # 5. AZURE OIDC AUTHENTICATION
       # ========================================
-
       - name: Azure Login
         uses: azure/login@v2
         with:
@@ -208,7 +210,6 @@ jobs:
       # ========================================
       # 6. VERIFY AZURE AUTHENTICATION
       # ========================================
-
       - name: Verify Azure authentication
         shell: bash
         env:
@@ -240,7 +241,6 @@ jobs:
       # ========================================
       # 7. SETUP TERRAFORM
       # ========================================
-
       - name: Setup Terraform
         uses: hashicorp/setup-terraform@v3
         with:
@@ -248,14 +248,54 @@ jobs:
           terraform_wrapper: false
 
       # ========================================
-      # 8. TERRAFORM INIT
+      # 8. VERIFY GITHUB APP CONFIGURATION
       # ========================================
+      - name: Verify GitHub App configuration
+        if: inputs.private_modules
+        shell: bash
+        env:
+          MODULES_APP_ID: ${{ secrets.MODULES_APP_ID }}
+          MODULES_APP_PRIVATE_KEY: ${{ secrets.MODULES_APP_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
 
+          if [ -z "$MODULES_APP_ID" ]; then
+            echo "::error::MODULES_APP_ID is missing"
+            exit 1
+          fi
+
+          if [ -z "$MODULES_APP_PRIVATE_KEY" ]; then
+            echo "::error::MODULES_APP_PRIVATE_KEY is missing"
+            exit 1
+          fi
+
+          echo "GitHub App configuration verified"
+
+      # ========================================
+      # 9. GENERATE GITHUB APP TOKEN
+      # ========================================
+      - name: Generate GitHub App token
+        id: modules-token
+        if: inputs.private_modules
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ secrets.MODULES_APP_ID }}
+          private-key: ${{ secrets.MODULES_APP_PRIVATE_KEY }}
+          owner: Nizar-DevOps
+          repositories: terraform-azurerm-modules
+          permission-contents: read
+
+      # ========================================
+      # 10. TERRAFORM INIT
+      # ========================================
       - name: Terraform Init
+        id: init
         shell: bash
         working-directory: ${{ inputs.working_directory }}
         env:
           BACKEND_CONFIG: ${{ inputs.backend_config }}
+          PRIVATE_MODULES: ${{ inputs.private_modules }}
+          GH_APP_TOKEN: ${{ steps.modules-token.outputs.token }}
 
           ARM_USE_OIDC: "true"
           ARM_USE_AZUREAD: "true"
@@ -265,18 +305,42 @@ jobs:
         run: |
           set -euo pipefail
 
+          if [ "$PRIVATE_MODULES" = "true" ]; then
+
+            if [ -z "$GH_APP_TOKEN" ]; then
+              echo "::error::GitHub App token is empty"
+              exit 1
+            fi
+
+            # Temporary Git configuration
+            GIT_CONFIG_FILE=$(mktemp)
+            chmod 600 "$GIT_CONFIG_FILE"
+
+            # Remove credentials when this step exits
+            trap 'rm -f "$GIT_CONFIG_FILE"' EXIT
+
+            git config --file "$GIT_CONFIG_FILE" \
+              url."https://x-access-token:${GH_APP_TOKEN}@github.com/Nizar-DevOps/terraform-azurerm-modules.git".insteadOf \
+              "https://github.com/Nizar-DevOps/terraform-azurerm-modules.git"
+
+            export GIT_CONFIG_GLOBAL="$GIT_CONFIG_FILE"
+
+            echo "Private module authentication configured"
+
+          fi
+
           terraform init \
             -backend-config="$BACKEND_CONFIG" \
             -reconfigure \
             -input=false \
-            -lockfile=readonly
+            -lockfile=readonly \
+            -no-color
 
           echo "Terraform initialization successful"
 
       # ========================================
-      # 9. TERRAFORM PLAN
+      # 11. TERRAFORM PLAN
       # ========================================
-
       - name: Terraform Plan
         id: plan
         shell: bash
@@ -319,9 +383,8 @@ jobs:
           echo "Terraform Plan completed successfully"
 
       # ========================================
-      # 10. GENERATE SAVED PLAN METADATA
+      # 12. GENERATE SAVED PLAN METADATA
       # ========================================
-
       - name: Prepare Plan Artifact
         if: ${{ inputs.save_plan }}
         shell: bash
@@ -338,10 +401,8 @@ jobs:
 
           test -f tfplan
 
-          # Generate saved plan checksum
           sha256sum tfplan > tfplan.sha256
 
-          # Record execution context
           printf '%s\n' "$GITHUB_SHA" \
             > plan-commit.txt
 
@@ -354,7 +415,6 @@ jobs:
           printf '%s\n' "$DEPLOYMENT_ACTION" \
             > plan-action.txt
 
-          # Record Terraform configuration
           printf '%s\n' "$BACKEND_CONFIG" \
             > plan-backend.txt
 
@@ -367,21 +427,17 @@ jobs:
           printf '%s\n' "$SUBSCRIPTION_ID" \
             > plan-subscription.txt
 
-          # Record Terraform version
           terraform version -json |
             jq -r '.terraform_version' \
             > plan-terraform-version.txt
 
-          # Record plan creation timestamp
           date -u +"%Y-%m-%dT%H:%M:%SZ" \
             > plan-created-at.txt
 
-          # Record backend configuration checksum
           sha256sum "$BACKEND_CONFIG" |
             awk '{print $1}' \
             > plan-backend-sha256.txt
 
-          # Record variable file checksum
           sha256sum "$VAR_FILE" |
             awk '{print $1}' \
             > plan-var-file-sha256.txt
@@ -389,9 +445,8 @@ jobs:
           echo "Terraform plan metadata generated"
 
       # ========================================
-      # 11. GENERATE PLAN SUMMARY
+      # 13. GENERATE PLAN SUMMARY
       # ========================================
-
       - name: Generate Terraform Plan Summary
         if: ${{ success() }}
         shell: bash
@@ -407,10 +462,8 @@ jobs:
           {
             echo "## Terraform Plan"
             echo ""
-
             echo "| Parameter | Value |"
             echo "|---|---|"
-
             echo "| Environment | $TARGET_ENV |"
             echo "| Terraform version | $TERRAFORM_VERSION |"
             echo "| Working directory | $WORKING_DIRECTORY |"
@@ -423,13 +476,11 @@ jobs:
 
             echo ""
             echo "Terraform Plan completed successfully."
-
           } >> "$GITHUB_STEP_SUMMARY"
 
       # ========================================
-      # 12. UPLOAD SAVED PLAN
+      # 14. UPLOAD SAVED PLAN
       # ========================================
-
       - name: Upload Terraform Plan
         if: ${{ inputs.save_plan }}
         uses: actions/upload-artifact@v4
