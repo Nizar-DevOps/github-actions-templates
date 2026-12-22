@@ -3,7 +3,6 @@ name: Terraform Apply
 on:
   workflow_call:
     inputs:
-
       environment:
         description: "Target environment"
         required: true
@@ -51,13 +50,25 @@ on:
         type: boolean
         default: false
 
+      private_modules:
+        description: "Enable private Terraform module authentication"
+        required: false
+        type: boolean
+        default: false
+
+    secrets:
+      MODULES_APP_ID:
+        required: false
+
+      MODULES_APP_PRIVATE_KEY:
+        required: false
+
 permissions:
   contents: read
   id-token: write
   actions: read
 
 jobs:
-
   terraform-apply:
     name: Terraform Apply
     runs-on: ubuntu-latest
@@ -74,7 +85,6 @@ jobs:
       # ========================================
       # 1. VERIFY DEPLOYMENT CONTEXT
       # ========================================
-
       - name: Verify deployment context
         shell: bash
         env:
@@ -103,7 +113,6 @@ jobs:
       # ========================================
       # 2. CHECKOUT REPOSITORY
       # ========================================
-
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
@@ -112,7 +121,6 @@ jobs:
       # ========================================
       # 3. VERIFY TERRAFORM CONFIGURATION
       # ========================================
-
       - name: Verify Terraform configuration
         shell: bash
         env:
@@ -127,7 +135,8 @@ jobs:
             "$BACKEND_CONFIG" \
             "$VAR_FILE"
           do
-            if [[ "$path" = /* ]] ||
+            if [ -z "$path" ] ||
+               [[ "$path" = /* ]] ||
                [[ "$path" = *".."* ]] ||
                [[ "$path" = *\\* ]] ||
                [[ "$path" = *$'\n'* ]]; then
@@ -146,7 +155,6 @@ jobs:
       # ========================================
       # 4. DOWNLOAD SAVED PLAN
       # ========================================
-
       - name: Download Terraform Plan
         uses: actions/download-artifact@v4
         with:
@@ -156,7 +164,6 @@ jobs:
       # ========================================
       # 5. VERIFY SAVED PLAN
       # ========================================
-
       - name: Verify saved plan
         shell: bash
         working-directory: ${{ inputs.working_directory }}
@@ -170,7 +177,6 @@ jobs:
         run: |
           set -euo pipefail
 
-          # Verify required files
           for file in \
             tfplan \
             tfplan.sha256 \
@@ -193,38 +199,30 @@ jobs:
             fi
           done
 
-          # Verify plan integrity
           sha256sum --check tfplan.sha256
 
-          # Verify execution context
           test "$(cat plan-commit.txt)" = "$GITHUB_SHA"
           test "$(cat plan-environment.txt)" = "$TARGET_ENV"
           test "$(cat plan-run-id.txt)" = "$GITHUB_RUN_ID"
           test "$(cat plan-action.txt)" = "PLAN_ONLY"
 
-          # Verify Terraform version
           test "$(cat plan-terraform-version.txt)" = \
             "$EXPECTED_TF_VERSION"
 
-          # Verify working directory
           test "$(cat plan-working-directory.txt)" = \
             "$WORKING_DIR"
 
-          # Verify Azure subscription
           test -n "$EXPECTED_SUBSCRIPTION"
 
           test "$(cat plan-subscription.txt)" = \
             "$EXPECTED_SUBSCRIPTION"
 
-          # Verify backend configuration path
           test "$(cat plan-backend.txt)" = \
             "$BACKEND_CONFIG"
 
-          # Verify variable file path
           test "$(cat plan-var-file.txt)" = \
             "$VAR_FILE"
 
-          # Verify backend checksum
           ACTUAL_BACKEND_SHA=$(sha256sum "$BACKEND_CONFIG" |
             awk '{print $1}')
 
@@ -233,7 +231,6 @@ jobs:
           test "$ACTUAL_BACKEND_SHA" = \
             "$EXPECTED_BACKEND_SHA"
 
-          # Verify variable file checksum
           ACTUAL_VAR_SHA=$(sha256sum "$VAR_FILE" |
             awk '{print $1}')
 
@@ -247,7 +244,6 @@ jobs:
       # ========================================
       # 6. VERIFY AZURE CONFIGURATION
       # ========================================
-
       - name: Verify Azure configuration
         shell: bash
         env:
@@ -266,7 +262,6 @@ jobs:
       # ========================================
       # 7. AZURE OIDC AUTHENTICATION
       # ========================================
-
       - name: Azure Login
         uses: azure/login@v2
         with:
@@ -277,7 +272,6 @@ jobs:
       # ========================================
       # 8. VERIFY AZURE AUTHENTICATION
       # ========================================
-
       - name: Verify Azure authentication
         shell: bash
         env:
@@ -302,7 +296,6 @@ jobs:
       # ========================================
       # 9. SETUP TERRAFORM
       # ========================================
-
       - name: Setup Terraform
         uses: hashicorp/setup-terraform@v3
         with:
@@ -310,14 +303,53 @@ jobs:
           terraform_wrapper: false
 
       # ========================================
-      # 10. INITIALIZE REMOTE BACKEND
+      # 10. VERIFY GITHUB APP CONFIGURATION
       # ========================================
+      - name: Verify GitHub App configuration
+        if: inputs.private_modules
+        shell: bash
+        env:
+          MODULES_APP_ID: ${{ secrets.MODULES_APP_ID }}
+          MODULES_APP_PRIVATE_KEY: ${{ secrets.MODULES_APP_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
 
+          if [ -z "$MODULES_APP_ID" ]; then
+            echo "::error::MODULES_APP_ID is missing"
+            exit 1
+          fi
+
+          if [ -z "$MODULES_APP_PRIVATE_KEY" ]; then
+            echo "::error::MODULES_APP_PRIVATE_KEY is missing"
+            exit 1
+          fi
+
+          echo "GitHub App configuration verified"
+
+      # ========================================
+      # 11. GENERATE GITHUB APP TOKEN
+      # ========================================
+      - name: Generate GitHub App token
+        id: modules-token
+        if: inputs.private_modules
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ secrets.MODULES_APP_ID }}
+          private-key: ${{ secrets.MODULES_APP_PRIVATE_KEY }}
+          owner: Nizar-DevOps
+          repositories: terraform-azurerm-modules
+          permission-contents: read
+
+      # ========================================
+      # 12. INITIALIZE REMOTE BACKEND
+      # ========================================
       - name: Terraform Init
         shell: bash
         working-directory: ${{ inputs.working_directory }}
         env:
           BACKEND_CONFIG: ${{ inputs.backend_config }}
+          PRIVATE_MODULES: ${{ inputs.private_modules }}
+          GH_APP_TOKEN: ${{ steps.modules-token.outputs.token }}
 
           ARM_USE_OIDC: "true"
           ARM_USE_AZUREAD: "true"
@@ -327,18 +359,40 @@ jobs:
         run: |
           set -euo pipefail
 
+          if [ "$PRIVATE_MODULES" = "true" ]; then
+
+            if [ -z "$GH_APP_TOKEN" ]; then
+              echo "::error::GitHub App token is empty"
+              exit 1
+            fi
+
+            GIT_CONFIG_FILE=$(mktemp)
+            chmod 600 "$GIT_CONFIG_FILE"
+
+            trap 'rm -f "$GIT_CONFIG_FILE"' EXIT
+
+            git config --file "$GIT_CONFIG_FILE" \
+              url."https://x-access-token:${GH_APP_TOKEN}@github.com/Nizar-DevOps/terraform-azurerm-modules.git".insteadOf \
+              "https://github.com/Nizar-DevOps/terraform-azurerm-modules.git"
+
+            export GIT_CONFIG_GLOBAL="$GIT_CONFIG_FILE"
+
+            echo "Private module authentication configured"
+
+          fi
+
           terraform init \
             -backend-config="$BACKEND_CONFIG" \
             -reconfigure \
             -input=false \
-            -lockfile=readonly
+            -lockfile=readonly \
+            -no-color
 
           echo "Terraform initialization successful"
 
       # ========================================
-      # 11. VERIFY TERRAFORM STATE
+      # 13. VERIFY TERRAFORM STATE
       # ========================================
-
       - name: Verify Terraform state access
         shell: bash
         working-directory: ${{ inputs.working_directory }}
@@ -356,9 +410,8 @@ jobs:
           echo "Terraform remote state is accessible"
 
       # ========================================
-      # 12. VERIFY TERRAFORM PLAN ACTIONS
+      # 14. VERIFY TERRAFORM PLAN ACTIONS
       # ========================================
-
       - name: Verify Terraform plan actions
         shell: bash
         working-directory: ${{ inputs.working_directory }}
@@ -369,7 +422,6 @@ jobs:
 
           terraform show -json tfplan > tfplan-review.json
 
-          # Validate supported actions
           jq -e '
             all(
               .resource_changes[]?;
@@ -385,7 +437,6 @@ jobs:
             )
           ' tfplan-review.json > /dev/null
 
-          # Reject destructive changes by default
           if [ "$ALLOW_DESTROY" != "true" ]; then
 
             jq -e '
@@ -404,9 +455,8 @@ jobs:
           echo "Terraform plan actions verified"
 
       # ========================================
-      # 13. CLEAN TEMPORARY JSON
+      # 15. CLEAN TEMPORARY JSON
       # ========================================
-
       - name: Remove temporary Terraform plan JSON
         if: always()
         shell: bash
@@ -415,9 +465,8 @@ jobs:
           rm -f tfplan-review.json
 
       # ========================================
-      # 14. VERIFY DEPLOYMENT MODE
+      # 16. VERIFY DEPLOYMENT MODE
       # ========================================
-
       - name: Verify deployment mode
         shell: bash
         env:
@@ -433,9 +482,8 @@ jobs:
           fi
 
       # ========================================
-      # 15. TERRAFORM APPLY
+      # 17. TERRAFORM APPLY
       # ========================================
-
       - name: Terraform Apply
         if: ${{ !inputs.dry_run }}
         shell: bash
@@ -456,9 +504,8 @@ jobs:
           echo "Terraform Apply completed successfully"
 
       # ========================================
-      # 16. TERRAFORM OUTPUT
+      # 18. TERRAFORM OUTPUT
       # ========================================
-
       - name: Terraform Output
         if: ${{ !inputs.dry_run }}
         shell: bash

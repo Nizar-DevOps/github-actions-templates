@@ -14,6 +14,19 @@ on:
         type: string
         default: "1.14.0"
 
+      private_modules:
+        description: "Enable private Terraform module authentication"
+        required: false
+        type: boolean
+        default: false
+
+    secrets:
+      MODULES_APP_ID:
+        required: false
+
+      MODULES_APP_PRIVATE_KEY:
+        required: false
+
 permissions:
   contents: read
 
@@ -27,7 +40,6 @@ jobs:
       # ========================================
       # 1. CHECKOUT REPOSITORY
       # ========================================
-
       - name: Checkout application repository
         uses: actions/checkout@v4
         with:
@@ -36,7 +48,6 @@ jobs:
       # ========================================
       # 2. VERIFY TERRAFORM DIRECTORY
       # ========================================
-
       - name: Verify Terraform directory
         shell: bash
         env:
@@ -51,7 +62,9 @@ jobs:
 
           if [[ "$WORKING_DIRECTORY" = /* ]] ||
              [[ "$WORKING_DIRECTORY" = *".."* ]] ||
-             [[ "$WORKING_DIRECTORY" = *\\* ]]; then
+             [[ "$WORKING_DIRECTORY" = *\\* ]] ||
+             [[ "$WORKING_DIRECTORY" = *$'\n'* ]]; then
+
             echo "::error::Invalid Terraform directory"
             exit 1
           fi
@@ -64,8 +77,7 @@ jobs:
           if ! find "$WORKING_DIRECTORY" \
             -maxdepth 1 \
             -type f \
-            -name "*.tf" |
-            grep -q .; then
+            -name "*.tf" | grep -q .; then
 
             echo "::error::No Terraform configuration files found"
             exit 1
@@ -76,7 +88,6 @@ jobs:
       # ========================================
       # 3. SETUP TERRAFORM
       # ========================================
-
       - name: Setup Terraform
         uses: hashicorp/setup-terraform@v3
         with:
@@ -86,7 +97,6 @@ jobs:
       # ========================================
       # 4. VERIFY TERRAFORM VERSION
       # ========================================
-
       - name: Verify Terraform version
         shell: bash
         env:
@@ -107,7 +117,6 @@ jobs:
       # ========================================
       # 5. CHECK TERRAFORM FORMATTING
       # ========================================
-
       - name: Check Terraform formatting
         id: formatting
         shell: bash
@@ -123,27 +132,94 @@ jobs:
           echo "Terraform formatting verified"
 
       # ========================================
-      # 6. INITIALIZE TERRAFORM
+      # 6. VERIFY GITHUB APP CONFIGURATION
       # ========================================
+      - name: Verify GitHub App configuration
+        if: inputs.private_modules
+        shell: bash
+        env:
+          MODULES_APP_ID: ${{ secrets.MODULES_APP_ID }}
+          MODULES_APP_PRIVATE_KEY: ${{ secrets.MODULES_APP_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
 
+          if [ -z "$MODULES_APP_ID" ]; then
+            echo "::error::MODULES_APP_ID is missing"
+            exit 1
+          fi
+
+          if [ -z "$MODULES_APP_PRIVATE_KEY" ]; then
+            echo "::error::MODULES_APP_PRIVATE_KEY is missing"
+            exit 1
+          fi
+
+          echo "GitHub App configuration verified"
+
+      # ========================================
+      # 7. GENERATE GITHUB APP TOKEN
+      # ========================================
+      - name: Generate GitHub App token
+        id: modules-token
+        if: inputs.private_modules
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ secrets.MODULES_APP_ID }}
+          private-key: ${{ secrets.MODULES_APP_PRIVATE_KEY }}
+          owner: Nizar-DevOps
+          repositories: terraform-azurerm-modules
+          permission-contents: read
+
+      # ========================================
+      # 8. INITIALIZE TERRAFORM
+      # ========================================
       - name: Initialize Terraform
         id: init
         shell: bash
         working-directory: ${{ inputs.working_directory }}
+        env:
+          PRIVATE_MODULES: ${{ inputs.private_modules }}
+          GH_APP_TOKEN: ${{ steps.modules-token.outputs.token }}
         run: |
           set -euo pipefail
+
+          if [ "$PRIVATE_MODULES" = "true" ]; then
+
+            if [ -z "$GH_APP_TOKEN" ]; then
+              echo "::error::GitHub App token is empty"
+              exit 1
+            fi
+
+            # Temporary Git configuration
+            GIT_CONFIG_FILE=$(mktemp)
+
+            chmod 600 "$GIT_CONFIG_FILE"
+
+            # Remove temporary credentials on exit
+            trap 'rm -f "$GIT_CONFIG_FILE"' EXIT
+
+            # Configure authentication for the private module
+            git config --file "$GIT_CONFIG_FILE" \
+              url."https://x-access-token:${GH_APP_TOKEN}@github.com/Nizar-DevOps/terraform-azurerm-modules.git".insteadOf \
+              "https://github.com/Nizar-DevOps/terraform-azurerm-modules.git"
+
+            # Make Git use the temporary configuration
+            export GIT_CONFIG_GLOBAL="$GIT_CONFIG_FILE"
+
+            echo "Private module authentication configured"
+
+          fi
 
           terraform init \
             -backend=false \
             -input=false \
-            -lockfile=readonly
+            -lockfile=readonly \
+            -no-color
 
           echo "Terraform initialization successful"
 
       # ========================================
-      # 7. VALIDATE TERRAFORM
+      # 9. VALIDATE TERRAFORM
       # ========================================
-
       - name: Validate Terraform
         id: validation
         shell: bash
@@ -156,15 +232,15 @@ jobs:
           echo "Terraform configuration is valid"
 
       # ========================================
-      # 8. VALIDATION SUMMARY
+      # 10. VALIDATION SUMMARY
       # ========================================
-
       - name: Generate validation summary
         if: always()
         shell: bash
         env:
           TERRAFORM_VERSION: ${{ inputs.terraform_version }}
           WORKING_DIRECTORY: ${{ inputs.working_directory }}
+          PRIVATE_MODULES: ${{ inputs.private_modules }}
           FORMATTING_RESULT: ${{ steps.formatting.outcome }}
           INIT_RESULT: ${{ steps.init.outcome }}
           VALIDATION_RESULT: ${{ steps.validation.outcome }}
@@ -178,7 +254,6 @@ jobs:
             STATUS="SUCCESS"
 
           else
-
             STATUS="FAILED"
 
           fi
@@ -190,6 +265,7 @@ jobs:
             echo "|---|---|"
             echo "| Terraform version | $TERRAFORM_VERSION |"
             echo "| Working directory | $WORKING_DIRECTORY |"
+            echo "| Private modules | $PRIVATE_MODULES |"
             echo "| Repository | $GITHUB_REPOSITORY |"
             echo "| Commit | $GITHUB_SHA |"
             echo ""
@@ -202,5 +278,4 @@ jobs:
             echo "| Terraform validation | $VALIDATION_RESULT |"
             echo ""
             echo "**Overall status: $STATUS**"
-
           } >> "$GITHUB_STEP_SUMMARY"

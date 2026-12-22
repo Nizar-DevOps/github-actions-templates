@@ -56,9 +56,21 @@ on:
         type: boolean
         default: true
 
+      private_modules:
+        description: "Enable GitHub App authentication for private modules"
+        required: false
+        type: boolean
+        default: false
+
     secrets:
       INFRACOST_API_KEY:
         required: true
+
+      MODULES_APP_ID:
+        required: false
+
+      MODULES_APP_PRIVATE_KEY:
+        required: false
 
 permissions:
   contents: read
@@ -70,7 +82,6 @@ jobs:
   # ========================================
   # 1. VALIDATE REQUEST
   # ========================================
-
   validate-request:
     name: Validate Deployment Request
     runs-on: ubuntu-latest
@@ -125,7 +136,6 @@ jobs:
   # ========================================
   # 2. TERRAFORM VALIDATION
   # ========================================
-
   validate:
     needs: validate-request
 
@@ -140,11 +150,15 @@ jobs:
     with:
       working_directory: ${{ inputs.working_directory }}
       terraform_version: ${{ inputs.terraform_version }}
+      private_modules: ${{ inputs.private_modules }}
+
+    secrets:
+      MODULES_APP_ID: ${{ secrets.MODULES_APP_ID }}
+      MODULES_APP_PRIVATE_KEY: ${{ secrets.MODULES_APP_PRIVATE_KEY }}
 
   # ========================================
   # 3. CHECKOV SECURITY
   # ========================================
-
   checkov:
     needs: validate
 
@@ -157,7 +171,6 @@ jobs:
   # ========================================
   # 4. TERRAFORM PLAN
   # ========================================
-
   plan:
     needs: checkov
 
@@ -172,11 +185,15 @@ jobs:
       save_plan: ${{ inputs.action == 'PLAN_APPLY' }}
       plan_artifact: ${{ inputs.plan_artifact }}
       deployment_action: PLAN_ONLY
+      private_modules: ${{ inputs.private_modules }}
+
+    secrets:
+      MODULES_APP_ID: ${{ secrets.MODULES_APP_ID }}
+      MODULES_APP_PRIVATE_KEY: ${{ secrets.MODULES_APP_PRIVATE_KEY }}
 
   # ========================================
   # 5. INFRACOST
   # ========================================
-
   infracost:
     needs: plan
 
@@ -193,7 +210,6 @@ jobs:
   # ========================================
   # 6. TERRAFORM APPLY
   # ========================================
-
   apply:
     needs:
       - plan
@@ -213,11 +229,15 @@ jobs:
       deployment_action: PLAN_APPLY
       dry_run: ${{ inputs.dry_run }}
       allow_destroy: false
+      private_modules: ${{ inputs.private_modules }}
+
+    secrets:
+      MODULES_APP_ID: ${{ secrets.MODULES_APP_ID }}
+      MODULES_APP_PRIVATE_KEY: ${{ secrets.MODULES_APP_PRIVATE_KEY }}
 
   # ========================================
   # 7. TERRAFORM DESTROY
   # ========================================
-
   destroy:
     needs: validate-request
 
@@ -240,11 +260,15 @@ jobs:
       execute_destroy: ${{ inputs.action == 'DESTROY' }}
       confirmation: ${{ inputs.confirmation }}
       dry_run: ${{ inputs.dry_run }}
+      private_modules: ${{ inputs.private_modules }}
+
+    secrets:
+      MODULES_APP_ID: ${{ secrets.MODULES_APP_ID }}
+      MODULES_APP_PRIVATE_KEY: ${{ secrets.MODULES_APP_PRIVATE_KEY }}
 
   # ========================================
   # 8. DEPLOYMENT SUMMARY
   # ========================================
-
   summary:
     name: Deployment Summary
     runs-on: ubuntu-latest
@@ -282,19 +306,13 @@ jobs:
 
           STATUS="SUCCESS"
           DETAILS=""
-          
-          # ========================================
-          # VERIFY REQUEST VALIDATION
-          # ========================================
 
           if [ "$REQUEST_RESULT" != "success" ]; then
+
             STATUS="FAILED"
             DETAILS="Deployment request validation failed."
-          else
 
-            # ========================================
-            # VERIFY EXPECTED WORKFLOW RESULTS
-            # ========================================
+          else
 
             case "$DEPLOY_ACTION" in
 
@@ -329,9 +347,7 @@ jobs:
                   DETAILS="Terraform Apply verification completed. No infrastructure changes were applied."
 
                 else
-
                   DETAILS="Terraform Apply completed successfully."
-
                 fi
                 ;;
 
@@ -343,9 +359,7 @@ jobs:
                   DETAILS="Terraform Destroy Plan failed."
 
                 else
-
                   DETAILS="Terraform Destroy Plan completed. No infrastructure changes were applied."
-
                 fi
                 ;;
 
@@ -361,9 +375,7 @@ jobs:
                   DETAILS="Terraform Destroy verification completed. No infrastructure changes were applied."
 
                 else
-
                   DETAILS="Terraform Destroy completed successfully."
-
                 fi
                 ;;
 
@@ -374,16 +386,12 @@ jobs:
                 ;;
 
             esac
-          fi
 
-          # ========================================
-          # GENERATE GITHUB ACTIONS SUMMARY
-          # ========================================
+          fi
 
           {
             echo "## Terraform Deployment Summary"
             echo ""
-
             echo "| Parameter | Value |"
             echo "|---|---|"
             echo "| Environment | $TARGET_ENV |"
@@ -392,10 +400,8 @@ jobs:
             echo "| Dry-run | $DRY_RUN |"
             echo "| Commit | $GITHUB_SHA |"
             echo ""
-
             echo "### Workflow Results"
             echo ""
-
             echo "| Workflow | Result |"
             echo "|---|---|"
             echo "| Request validation | $REQUEST_RESULT |"
@@ -406,18 +412,12 @@ jobs:
             echo "| Terraform Apply | $APPLY_RESULT |"
             echo "| Terraform Destroy | $DESTROY_RESULT |"
             echo ""
-
             echo "### Execution Result"
             echo ""
             echo "**$STATUS**"
             echo ""
             echo "$DETAILS"
-
           } >> "$GITHUB_STEP_SUMMARY"
-
-          # ========================================
-          # ENFORCE FINAL PIPELINE STATUS
-          # ========================================
 
           if [ "$STATUS" != "SUCCESS" ]; then
             echo "::error::$DETAILS"
