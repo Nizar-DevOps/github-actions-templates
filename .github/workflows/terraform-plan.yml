@@ -53,6 +53,12 @@ on:
         type: boolean
         default: false
 
+      module_repositories:
+        description: "Newline-separated private Terraform module repositories"
+        required: false
+        type: string
+        default: ""
+
     secrets:
       MODULES_APP_ID:
         required: false
@@ -272,7 +278,54 @@ jobs:
           echo "GitHub App configuration verified"
 
       # ========================================
-      # 9. GENERATE GITHUB APP TOKEN
+      # 9. VERIFY PRIVATE MODULE REPOSITORIES
+      # ========================================
+      - name: Verify private module repositories
+        if: inputs.private_modules
+        shell: bash
+        env:
+          MODULE_REPOSITORIES: ${{ inputs.module_repositories }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "$MODULE_REPOSITORIES" ]; then
+            echo "::error::module_repositories cannot be empty"
+            exit 1
+          fi
+
+          COUNT=0
+          declare -A SEEN_REPOSITORIES
+
+          while IFS= read -r REPOSITORY || [ -n "$REPOSITORY" ]; do
+
+            REPOSITORY="${REPOSITORY%$'\r'}"
+
+            [ -z "$REPOSITORY" ] && continue
+
+            if [[ ! "$REPOSITORY" =~ ^[A-Za-z0-9_.-]+$ ]]; then
+              echo "::error::Invalid module repository name"
+              exit 1
+            fi
+
+            if [[ -n "${SEEN_REPOSITORIES[$REPOSITORY]:-}" ]]; then
+              echo "::error::Duplicate repository: $REPOSITORY"
+              exit 1
+            fi
+
+            SEEN_REPOSITORIES["$REPOSITORY"]=1
+            COUNT=$((COUNT + 1))
+
+          done <<< "$MODULE_REPOSITORIES"
+
+          if [ "$COUNT" -eq 0 ]; then
+            echo "::error::No module repositories provided"
+            exit 1
+          fi
+
+          echo "Validated $COUNT private module repositories"
+
+      # ========================================
+      # 10. GENERATE GITHUB APP TOKEN
       # ========================================
       - name: Generate GitHub App token
         id: modules-token
@@ -282,11 +335,11 @@ jobs:
           app-id: ${{ secrets.MODULES_APP_ID }}
           private-key: ${{ secrets.MODULES_APP_PRIVATE_KEY }}
           owner: Nizar-DevOps
-          repositories: terraform-azurerm-static-site
+          repositories: ${{ inputs.module_repositories }}
           permission-contents: read
 
       # ========================================
-      # 10. TERRAFORM INIT
+      # 11. TERRAFORM INIT
       # ========================================
       - name: Terraform Init
         id: init
@@ -295,6 +348,7 @@ jobs:
         env:
           BACKEND_CONFIG: ${{ inputs.backend_config }}
           PRIVATE_MODULES: ${{ inputs.private_modules }}
+          MODULE_REPOSITORIES: ${{ inputs.module_repositories }}
           GH_APP_TOKEN: ${{ steps.modules-token.outputs.token }}
 
           ARM_USE_OIDC: "true"
@@ -318,10 +372,10 @@ jobs:
             GIT_CONFIG_FILE=$(mktemp)
             chmod 600 "$GIT_CONFIG_FILE"
 
-            # Remove credentials when the step exits
+            # Remove credentials when this step exits
             trap 'rm -f "$GIT_CONFIG_FILE"' EXIT
 
-            # Configure authentication for organization repositories
+            # Generic authentication for Nizar-DevOps repositories
             git config --file "$GIT_CONFIG_FILE" \
               url."https://x-access-token:${GH_APP_TOKEN}@github.com/Nizar-DevOps/".insteadOf \
               "https://github.com/Nizar-DevOps/"
@@ -331,12 +385,22 @@ jobs:
 
             echo "Private module authentication configured"
 
-            # Verify private repository access
-            git ls-remote \
-              "https://github.com/Nizar-DevOps/terraform-azurerm-static-site.git" \
-              HEAD > /dev/null
+            # Verify access to every requested repository
+            while IFS= read -r REPOSITORY || [ -n "$REPOSITORY" ]; do
 
-            echo "Private module authentication verified"
+              REPOSITORY="${REPOSITORY%$'\r'}"
+
+              [ -z "$REPOSITORY" ] && continue
+
+              echo "Verifying access to $REPOSITORY"
+
+              git ls-remote \
+                "https://github.com/Nizar-DevOps/${REPOSITORY}.git" \
+                HEAD > /dev/null
+
+            done <<< "$MODULE_REPOSITORIES"
+
+            echo "All private module repositories verified"
 
           fi
 
@@ -352,7 +416,7 @@ jobs:
           echo "Terraform initialization successful"
 
       # ========================================
-      # 11. TERRAFORM PLAN
+      # 12. TERRAFORM PLAN
       # ========================================
       - name: Terraform Plan
         id: plan
@@ -396,7 +460,7 @@ jobs:
           echo "Terraform Plan completed successfully"
 
       # ========================================
-      # 12. GENERATE SAVED PLAN METADATA
+      # 13. GENERATE SAVED PLAN METADATA
       # ========================================
       - name: Prepare Plan Artifact
         if: ${{ inputs.save_plan }}
@@ -458,7 +522,7 @@ jobs:
           echo "Terraform plan metadata generated"
 
       # ========================================
-      # 13. GENERATE PLAN SUMMARY
+      # 14. GENERATE PLAN SUMMARY
       # ========================================
       - name: Generate Terraform Plan Summary
         if: ${{ success() }}
@@ -489,10 +553,11 @@ jobs:
 
             echo ""
             echo "Terraform Plan completed successfully."
+
           } >> "$GITHUB_STEP_SUMMARY"
 
       # ========================================
-      # 14. UPLOAD SAVED PLAN
+      # 15. UPLOAD SAVED PLAN
       # ========================================
       - name: Upload Terraform Plan
         if: ${{ inputs.save_plan }}

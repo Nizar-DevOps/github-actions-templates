@@ -35,6 +35,25 @@ on:
         type: string
         default: "normal"
 
+      private_modules:
+        description: "Enable private Terraform module authentication"
+        required: false
+        type: boolean
+        default: false
+
+      module_repositories:
+        description: "Newline-separated private Terraform module repositories"
+        required: false
+        type: string
+        default: ""
+
+    secrets:
+      MODULES_APP_ID:
+        required: false
+
+      MODULES_APP_PRIVATE_KEY:
+        required: false
+
 permissions:
   contents: read
   id-token: write
@@ -52,7 +71,6 @@ jobs:
       # ========================================
       # 1. CHECKOUT REPOSITORY
       # ========================================
-
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
@@ -61,7 +79,6 @@ jobs:
       # ========================================
       # 2. VALIDATE CONFIGURATION
       # ========================================
-
       - name: Validate drift configuration
         shell: bash
         env:
@@ -95,7 +112,6 @@ jobs:
                [[ "$path" = *".."* ]] ||
                [[ "$path" = *\\* ]] ||
                [[ "$path" = *$'\n'* ]]; then
-
               echo "::error::Invalid Terraform path"
               exit 1
             fi
@@ -110,7 +126,6 @@ jobs:
       # ========================================
       # 3. VERIFY AZURE CONFIGURATION
       # ========================================
-
       - name: Verify Azure configuration
         shell: bash
         env:
@@ -129,7 +144,6 @@ jobs:
       # ========================================
       # 4. AZURE OIDC AUTHENTICATION
       # ========================================
-
       - name: Azure Login
         uses: azure/login@v2
         with:
@@ -140,7 +154,6 @@ jobs:
       # ========================================
       # 5. VERIFY AZURE AUTHENTICATION
       # ========================================
-
       - name: Verify Azure authentication
         shell: bash
         env:
@@ -165,7 +178,6 @@ jobs:
       # ========================================
       # 6. SETUP TERRAFORM
       # ========================================
-
       - name: Setup Terraform
         uses: hashicorp/setup-terraform@v3
         with:
@@ -173,14 +185,84 @@ jobs:
           terraform_wrapper: false
 
       # ========================================
-      # 7. TERRAFORM INIT
+      # 7. VERIFY PRIVATE MODULE REPOSITORIES
       # ========================================
+      - name: Verify private module repositories
+        if: inputs.private_modules
+        shell: bash
+        env:
+          MODULE_REPOSITORIES: ${{ inputs.module_repositories }}
+          MODULES_APP_ID: ${{ secrets.MODULES_APP_ID }}
+          MODULES_APP_PRIVATE_KEY: ${{ secrets.MODULES_APP_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
 
+          if [ -z "$MODULES_APP_ID" ]; then
+            echo "::error::MODULES_APP_ID is missing"
+            exit 1
+          fi
+
+          if [ -z "$MODULES_APP_PRIVATE_KEY" ]; then
+            echo "::error::MODULES_APP_PRIVATE_KEY is missing"
+            exit 1
+          fi
+
+          COUNT=0
+          declare -A SEEN_REPOSITORIES
+
+          while IFS= read -r REPOSITORY || [ -n "$REPOSITORY" ]; do
+
+            REPOSITORY="${REPOSITORY%$'\r'}"
+
+            [ -z "$REPOSITORY" ] && continue
+
+            if [[ ! "$REPOSITORY" =~ ^[A-Za-z0-9_.-]+$ ]]; then
+              echo "::error::Invalid module repository name"
+              exit 1
+            fi
+
+            if [[ -n "${SEEN_REPOSITORIES[$REPOSITORY]:-}" ]]; then
+              echo "::error::Duplicate repository: $REPOSITORY"
+              exit 1
+            fi
+
+            SEEN_REPOSITORIES["$REPOSITORY"]=1
+            COUNT=$((COUNT + 1))
+
+          done <<< "$MODULE_REPOSITORIES"
+
+          if [ "$COUNT" -eq 0 ]; then
+            echo "::error::No module repositories provided"
+            exit 1
+          fi
+
+          echo "Validated $COUNT private module repositories"
+
+      # ========================================
+      # 8. GENERATE GITHUB APP TOKEN
+      # ========================================
+      - name: Generate GitHub App token
+        id: modules-token
+        if: inputs.private_modules
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ secrets.MODULES_APP_ID }}
+          private-key: ${{ secrets.MODULES_APP_PRIVATE_KEY }}
+          owner: Nizar-DevOps
+          repositories: ${{ inputs.module_repositories }}
+          permission-contents: read
+
+      # ========================================
+      # 9. TERRAFORM INIT
+      # ========================================
       - name: Terraform Init
         shell: bash
         working-directory: ${{ inputs.working_directory }}
         env:
           BACKEND_CONFIG: ${{ inputs.backend_config }}
+          PRIVATE_MODULES: ${{ inputs.private_modules }}
+          MODULE_REPOSITORIES: ${{ inputs.module_repositories }}
+          GH_APP_TOKEN: ${{ steps.modules-token.outputs.token }}
 
           ARM_USE_OIDC: "true"
           ARM_USE_AZUREAD: "true"
@@ -190,18 +272,59 @@ jobs:
         run: |
           set -euo pipefail
 
+          if [ "$PRIVATE_MODULES" = "true" ]; then
+
+            if [ -z "$GH_APP_TOKEN" ]; then
+              echo "::error::GitHub App token is empty"
+              exit 1
+            fi
+
+            echo "::add-mask::$GH_APP_TOKEN"
+
+            GIT_CONFIG_FILE=$(mktemp)
+            chmod 600 "$GIT_CONFIG_FILE"
+
+            trap 'rm -f "$GIT_CONFIG_FILE"' EXIT
+
+            git config --file "$GIT_CONFIG_FILE" \
+              url."https://x-access-token:${GH_APP_TOKEN}@github.com/Nizar-DevOps/".insteadOf \
+              "https://github.com/Nizar-DevOps/"
+
+            export GIT_CONFIG_GLOBAL="$GIT_CONFIG_FILE"
+            export GIT_TERMINAL_PROMPT=0
+
+            echo "Private module authentication configured"
+
+            while IFS= read -r REPOSITORY || [ -n "$REPOSITORY" ]; do
+
+              REPOSITORY="${REPOSITORY%$'\r'}"
+
+              [ -z "$REPOSITORY" ] && continue
+
+              echo "Verifying access to $REPOSITORY"
+
+              git ls-remote \
+                "https://github.com/Nizar-DevOps/${REPOSITORY}.git" \
+                HEAD > /dev/null
+
+            done <<< "$MODULE_REPOSITORIES"
+
+            echo "All private module repositories verified"
+
+          fi
+
           terraform init \
             -backend-config="$BACKEND_CONFIG" \
             -reconfigure \
             -input=false \
-            -lockfile=readonly
+            -lockfile=readonly \
+            -no-color
 
           echo "Terraform initialization successful"
 
       # ========================================
-      # 8. DETECT INFRASTRUCTURE DRIFT
+      # 10. DETECT INFRASTRUCTURE DRIFT
       # ========================================
-
       - name: Detect infrastructure drift
         id: drift
         shell: bash
@@ -263,9 +386,8 @@ jobs:
           esac
 
       # ========================================
-      # 9. GENERATE DRIFT SUMMARY
+      # 11. GENERATE DRIFT SUMMARY
       # ========================================
-
       - name: Generate Drift Summary
         if: always()
         shell: bash
@@ -304,9 +426,8 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       # ========================================
-      # 10. UPLOAD DRIFT REPORT
+      # 12. UPLOAD DRIFT REPORT
       # ========================================
-
       - name: Upload Drift Report
         if: always()
         uses: actions/upload-artifact@v4

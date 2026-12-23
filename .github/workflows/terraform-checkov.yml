@@ -20,6 +20,25 @@ on:
         type: boolean
         default: true
 
+      private_modules:
+        description: "Enable private Terraform module authentication"
+        required: false
+        type: boolean
+        default: false
+
+      module_repositories:
+        description: "Newline-separated private Terraform module repositories"
+        required: false
+        type: string
+        default: ""
+
+    secrets:
+      MODULES_APP_ID:
+        required: false
+
+      MODULES_APP_PRIVATE_KEY:
+        required: false
+
 permissions:
   contents: read
 
@@ -33,7 +52,6 @@ jobs:
       # ========================================
       # 1. CHECKOUT REPOSITORY
       # ========================================
-
       - name: Checkout application repository
         uses: actions/checkout@v4
         with:
@@ -42,7 +60,6 @@ jobs:
       # ========================================
       # 2. VERIFY TERRAFORM DIRECTORY
       # ========================================
-
       - name: Verify Terraform directory
         shell: bash
         env:
@@ -50,7 +67,10 @@ jobs:
         run: |
           set -euo pipefail
 
-          test -n "$WORKING_DIRECTORY"
+          if [ -z "$WORKING_DIRECTORY" ]; then
+            echo "::error::Terraform directory is empty"
+            exit 1
+          fi
 
           if [[ "$WORKING_DIRECTORY" = /* ]] ||
              [[ "$WORKING_DIRECTORY" = *".."* ]] ||
@@ -68,8 +88,7 @@ jobs:
 
           if ! find "$WORKING_DIRECTORY" \
             -type f \
-            -name "*.tf" |
-            grep -q .; then
+            -name "*.tf" | grep -q .; then
 
             echo "::error::No Terraform files found"
             exit 1
@@ -80,7 +99,6 @@ jobs:
       # ========================================
       # 3. SETUP PYTHON
       # ========================================
-
       - name: Setup Python
         uses: actions/setup-python@v5
         with:
@@ -89,7 +107,6 @@ jobs:
       # ========================================
       # 4. INSTALL CHECKOV
       # ========================================
-
       - name: Install Checkov
         shell: bash
         env:
@@ -105,27 +122,167 @@ jobs:
           echo "Checkov installed successfully"
 
       # ========================================
-      # 5. RUN CHECKOV
+      # 5. VERIFY GITHUB APP CONFIGURATION
       # ========================================
+      - name: Verify GitHub App configuration
+        if: inputs.private_modules
+        shell: bash
+        env:
+          MODULES_APP_ID: ${{ secrets.MODULES_APP_ID }}
+          MODULES_APP_PRIVATE_KEY: ${{ secrets.MODULES_APP_PRIVATE_KEY }}
+          MODULE_REPOSITORIES: ${{ inputs.module_repositories }}
+        run: |
+          set -euo pipefail
 
+          if [ -z "$MODULES_APP_ID" ]; then
+            echo "::error::MODULES_APP_ID is missing"
+            exit 1
+          fi
+
+          if [ -z "$MODULES_APP_PRIVATE_KEY" ]; then
+            echo "::error::MODULES_APP_PRIVATE_KEY is missing"
+            exit 1
+          fi
+
+          if [ -z "$MODULE_REPOSITORIES" ]; then
+            echo "::error::module_repositories is missing"
+            exit 1
+          fi
+
+          echo "GitHub App configuration verified"
+
+      # ========================================
+      # 6. VERIFY PRIVATE MODULE REPOSITORIES
+      # ========================================
+      - name: Verify private module repositories
+        if: inputs.private_modules
+        shell: bash
+        env:
+          MODULE_REPOSITORIES: ${{ inputs.module_repositories }}
+        run: |
+          set -euo pipefail
+
+          COUNT=0
+          declare -A SEEN_REPOSITORIES
+
+          while IFS= read -r REPOSITORY || [ -n "$REPOSITORY" ]; do
+
+            REPOSITORY="${REPOSITORY%$'\r'}"
+
+            [ -z "$REPOSITORY" ] && continue
+
+            if [[ ! "$REPOSITORY" =~ ^[A-Za-z0-9_.-]+$ ]]; then
+              echo "::error::Invalid module repository name"
+              exit 1
+            fi
+
+            if [[ -n "${SEEN_REPOSITORIES[$REPOSITORY]:-}" ]]; then
+              echo "::error::Duplicate repository: $REPOSITORY"
+              exit 1
+            fi
+
+            SEEN_REPOSITORIES["$REPOSITORY"]=1
+            COUNT=$((COUNT + 1))
+
+          done <<< "$MODULE_REPOSITORIES"
+
+          if [ "$COUNT" -eq 0 ]; then
+            echo "::error::No module repositories provided"
+            exit 1
+          fi
+
+          echo "Validated $COUNT private module repositories"
+
+      # ========================================
+      # 7. GENERATE GITHUB APP TOKEN
+      # ========================================
+      - name: Generate GitHub App token
+        id: modules-token
+        if: inputs.private_modules
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ secrets.MODULES_APP_ID }}
+          private-key: ${{ secrets.MODULES_APP_PRIVATE_KEY }}
+          owner: Nizar-DevOps
+          repositories: ${{ inputs.module_repositories }}
+          permission-contents: read
+
+      # ========================================
+      # 8. RUN CHECKOV SECURITY SCAN
+      # ========================================
       - name: Run Checkov
         id: checkov
         shell: bash
         env:
           WORKING_DIRECTORY: ${{ inputs.working_directory }}
+          PRIVATE_MODULES: ${{ inputs.private_modules }}
+          MODULE_REPOSITORIES: ${{ inputs.module_repositories }}
+          GH_APP_TOKEN: ${{ steps.modules-token.outputs.token }}
         run: |
           set -euo pipefail
 
           mkdir -p checkov-results
 
-          # Capture JSON directly at the expected path.
-          # Keep stderr separate for diagnostics.
+          # ====================================
+          # PRIVATE MODULE AUTHENTICATION
+          # ====================================
+          if [ "$PRIVATE_MODULES" = "true" ]; then
+
+            if [ -z "$GH_APP_TOKEN" ]; then
+              echo "::error::GitHub App token is empty"
+              exit 1
+            fi
+
+            echo "::add-mask::$GH_APP_TOKEN"
+
+            # Create temporary Git configuration
+            GIT_CONFIG_FILE=$(mktemp)
+
+            chmod 600 "$GIT_CONFIG_FILE"
+
+            # Remove credentials when the step exits
+            trap 'rm -f "$GIT_CONFIG_FILE"' EXIT
+
+            # Generic authentication for Nizar-DevOps
+            git config --file "$GIT_CONFIG_FILE" \
+              url."https://x-access-token:${GH_APP_TOKEN}@github.com/Nizar-DevOps/".insteadOf \
+              "https://github.com/Nizar-DevOps/"
+
+            export GIT_CONFIG_GLOBAL="$GIT_CONFIG_FILE"
+            export GIT_TERMINAL_PROMPT=0
+
+            echo "Private module authentication configured"
+
+            # Verify repository access
+            while IFS= read -r REPOSITORY || [ -n "$REPOSITORY" ]; do
+
+              REPOSITORY="${REPOSITORY%$'\r'}"
+
+              [ -z "$REPOSITORY" ] && continue
+
+              echo "Verifying access to $REPOSITORY"
+
+              git ls-remote \
+                "https://github.com/Nizar-DevOps/${REPOSITORY}.git" \
+                HEAD > /dev/null
+
+            done <<< "$MODULE_REPOSITORIES"
+
+            echo "All private module repositories verified"
+
+          fi
+
+          # ====================================
+          # CHECKOV EXECUTION
+          # ====================================
+          echo "Starting Checkov security scan..."
 
           set +e
 
           checkov \
             -d "$WORKING_DIRECTORY" \
             --framework terraform \
+            --download-external-modules true \
             --output json \
             --compact \
             > checkov-results/report.json \
@@ -144,9 +301,46 @@ jobs:
           fi
 
       # ========================================
-      # 6. VERIFY CHECKOV REPORT
+      # 9. VERIFY EXTERNAL MODULE DOWNLOADS
       # ========================================
+      - name: Verify external module downloads
+        id: modules
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
 
+          LOG="checkov-results/checkov-stderr.log"
+
+          if [ ! -f "$LOG" ]; then
+            echo "valid=false" >> "$GITHUB_OUTPUT"
+            echo "::error::Checkov diagnostic log missing"
+            exit 0
+          fi
+
+          # Detect unresolved Terraform modules
+          if grep -Eiq \
+            'Failed to download module|Unable to load module|failed to load via' \
+            "$LOG"; then
+
+            echo "valid=false" >> "$GITHUB_OUTPUT"
+
+            echo "::error::Terraform module loading failed"
+
+            # Do not print potentially credential-bearing
+            # Git diagnostic output.
+
+          else
+
+            echo "valid=true" >> "$GITHUB_OUTPUT"
+
+            echo "No module loading failures detected"
+
+          fi
+
+      # ========================================
+      # 10. VERIFY CHECKOV REPORT
+      # ========================================
       - name: Verify Checkov report
         id: report
         if: always()
@@ -181,7 +375,9 @@ jobs:
           ' "$REPORT" > /dev/null; then
 
             echo "valid=false" >> "$GITHUB_OUTPUT"
+
             echo "::error::Invalid Checkov JSON report"
+
             exit 0
           fi
 
@@ -190,9 +386,8 @@ jobs:
           echo "Checkov report verified"
 
       # ========================================
-      # 7. GENERATE SECURITY SUMMARY
+      # 11. GENERATE SECURITY SUMMARY
       # ========================================
-
       - name: Generate Checkov Summary
         if: always()
         shell: bash
@@ -200,6 +395,9 @@ jobs:
           CHECKOV_VERSION: ${{ inputs.checkov_version }}
           CHECKOV_EXIT_CODE: ${{ steps.checkov.outputs.exit_code }}
           REPORT_VALID: ${{ steps.report.outputs.valid }}
+          MODULES_VALID: ${{ steps.modules.outputs.valid }}
+          PRIVATE_MODULES: ${{ inputs.private_modules }}
+          MODULE_REPOSITORIES: ${{ inputs.module_repositories }}
         run: |
           set -euo pipefail
 
@@ -213,7 +411,6 @@ jobs:
           if [ "$REPORT_VALID" = "true" ]; then
 
             PASSED=$(jq -r '
-              [ .[]? ] as $unused |
               if type == "array" then
                 map(.summary.passed) | add
               else
@@ -253,6 +450,8 @@ jobs:
             echo "| Parameter | Value |"
             echo "|---|---|"
             echo "| Checkov version | $CHECKOV_VERSION |"
+            echo "| Private modules | $PRIVATE_MODULES |"
+            echo "| External module loading | ${MODULES_VALID:-false} |"
             echo "| Passed checks | $PASSED |"
             echo "| Failed checks | $FAILED |"
             echo "| Skipped checks | $SKIPPED |"
@@ -260,37 +459,62 @@ jobs:
             echo "| Exit code | ${CHECKOV_EXIT_CODE:-N/A} |"
             echo "| Report valid | ${REPORT_VALID:-false} |"
             echo "| Commit | $GITHUB_SHA |"
+            echo ""
+            echo "### Private Module Repositories"
+            echo ""
+
+            if [ "$PRIVATE_MODULES" = "true" ]; then
+
+              while IFS= read -r REPOSITORY || [ -n "$REPOSITORY" ]; do
+
+                REPOSITORY="${REPOSITORY%$'\r'}"
+
+                [ -z "$REPOSITORY" ] && continue
+
+                echo "- $REPOSITORY"
+
+              done <<< "$MODULE_REPOSITORIES"
+
+            else
+              echo "Private module authentication disabled."
+            fi
+
           } >> "$GITHUB_STEP_SUMMARY"
 
       # ========================================
-      # 8. UPLOAD CHECKOV REPORT
+      # 12. UPLOAD CHECKOV REPORT
       # ========================================
-
       - name: Upload Checkov Report
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: terraform-checkov-report
-          path: checkov-results/report.json
+          path: |
+            checkov-results/report.json
           retention-days: 7
           if-no-files-found: ignore
 
       # ========================================
-      # 9. ENFORCE SECURITY GATE
+      # 13. ENFORCE SECURITY GATE
       # ========================================
-
       - name: Enforce Checkov Security Gate
         if: always()
         shell: bash
         env:
           CHECKOV_EXIT_CODE: ${{ steps.checkov.outputs.exit_code }}
           REPORT_VALID: ${{ steps.report.outputs.valid }}
+          MODULES_VALID: ${{ steps.modules.outputs.valid }}
           FAIL_ON_ERROR: ${{ inputs.fail_on_error }}
         run: |
           set -euo pipefail
 
           if [ -z "$CHECKOV_EXIT_CODE" ]; then
             echo "::error::Checkov did not complete"
+            exit 1
+          fi
+
+          if [ "$MODULES_VALID" != "true" ]; then
+            echo "::error::External module loading verification failed"
             exit 1
           fi
 
@@ -323,7 +547,7 @@ jobs:
             exit 1
           fi
 
-          # Non-zero without findings indicates an execution problem.
+          # Execution errors must not be ignored.
           if [ "$CHECKOV_EXIT_CODE" != "0" ] &&
              [ "$FAILED" -eq 0 ]; then
 
@@ -331,7 +555,7 @@ jobs:
             exit 1
           fi
 
-          # Security findings follow the configured policy.
+          # Enforce security findings.
           if [ "$FAILED" -gt 0 ]; then
 
             if [ "$FAIL_ON_ERROR" = "true" ]; then
@@ -342,5 +566,7 @@ jobs:
             echo "::warning::Checkov security findings accepted"
 
           else
+
             echo "Checkov security gate passed"
+
           fi

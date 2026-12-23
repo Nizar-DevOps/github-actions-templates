@@ -62,6 +62,12 @@ on:
         type: boolean
         default: false
 
+      module_repositories:
+        description: "Newline-separated private Terraform module repositories"
+        required: false
+        type: string
+        default: ""
+
     secrets:
       MODULES_APP_ID:
         required: false
@@ -155,7 +161,6 @@ jobs:
                [[ "$path" = *".."* ]] ||
                [[ "$path" = *\\* ]] ||
                [[ "$path" = *$'\n'* ]]; then
-
               echo "::error::Invalid Terraform path"
               exit 1
             fi
@@ -227,7 +232,58 @@ jobs:
           terraform_wrapper: false
 
       # ========================================
-      # 8. GENERATE GITHUB APP TOKEN
+      # 8. VERIFY MODULE REPOSITORIES
+      # ========================================
+      - name: Verify private module repositories
+        if: inputs.private_modules
+        shell: bash
+        env:
+          MODULE_REPOSITORIES: ${{ inputs.module_repositories }}
+          MODULES_APP_ID: ${{ secrets.MODULES_APP_ID }}
+          MODULES_APP_PRIVATE_KEY: ${{ secrets.MODULES_APP_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+
+          test -n "$MODULES_APP_ID" || {
+            echo "::error::MODULES_APP_ID is missing"
+            exit 1
+          }
+
+          test -n "$MODULES_APP_PRIVATE_KEY" || {
+            echo "::error::MODULES_APP_PRIVATE_KEY is missing"
+            exit 1
+          }
+
+          COUNT=0
+          declare -A SEEN_REPOSITORIES
+
+          while IFS= read -r REPOSITORY || [ -n "$REPOSITORY" ]; do
+            REPOSITORY="${REPOSITORY%$'\r'}"
+            [ -z "$REPOSITORY" ] && continue
+
+            if [[ ! "$REPOSITORY" =~ ^[A-Za-z0-9_.-]+$ ]]; then
+              echo "::error::Invalid module repository name"
+              exit 1
+            fi
+
+            if [[ -n "${SEEN_REPOSITORIES[$REPOSITORY]:-}" ]]; then
+              echo "::error::Duplicate repository: $REPOSITORY"
+              exit 1
+            fi
+
+            SEEN_REPOSITORIES["$REPOSITORY"]=1
+            COUNT=$((COUNT + 1))
+          done <<< "$MODULE_REPOSITORIES"
+
+          if [ "$COUNT" -eq 0 ]; then
+            echo "::error::No module repositories provided"
+            exit 1
+          fi
+
+          echo "Validated $COUNT private module repositories"
+
+      # ========================================
+      # 9. GENERATE GITHUB APP TOKEN
       # ========================================
       - name: Generate GitHub App token
         id: modules-token
@@ -237,11 +293,11 @@ jobs:
           app-id: ${{ secrets.MODULES_APP_ID }}
           private-key: ${{ secrets.MODULES_APP_PRIVATE_KEY }}
           owner: Nizar-DevOps
-          repositories: terraform-azurerm-static-site
+          repositories: ${{ inputs.module_repositories }}
           permission-contents: read
 
       # ========================================
-      # 9. TERRAFORM INIT
+      # 10. TERRAFORM INIT
       # ========================================
       - name: Terraform Init
         shell: bash
@@ -249,6 +305,7 @@ jobs:
         env:
           BACKEND_CONFIG: ${{ inputs.backend_config }}
           PRIVATE_MODULES: ${{ inputs.private_modules }}
+          MODULE_REPOSITORIES: ${{ inputs.module_repositories }}
           GH_APP_TOKEN: ${{ steps.modules-token.outputs.token }}
 
           ARM_USE_OIDC: "true"
@@ -260,7 +317,6 @@ jobs:
           set -euo pipefail
 
           if [ "$PRIVATE_MODULES" = "true" ]; then
-
             if [ -z "$GH_APP_TOKEN" ]; then
               echo "::error::GitHub App token is empty"
               exit 1
@@ -270,7 +326,6 @@ jobs:
 
             GIT_CONFIG_FILE=$(mktemp)
             chmod 600 "$GIT_CONFIG_FILE"
-
             trap 'rm -f "$GIT_CONFIG_FILE"' EXIT
 
             git config --file "$GIT_CONFIG_FILE" \
@@ -282,12 +337,18 @@ jobs:
 
             echo "Private module authentication configured"
 
-            git ls-remote \
-              "https://github.com/Nizar-DevOps/terraform-azurerm-static-site.git" \
-              HEAD > /dev/null
+            while IFS= read -r REPOSITORY || [ -n "$REPOSITORY" ]; do
+              REPOSITORY="${REPOSITORY%$'\r'}"
+              [ -z "$REPOSITORY" ] && continue
 
-            echo "Private module authentication verified"
+              echo "Verifying access to $REPOSITORY"
 
+              git ls-remote \
+                "https://github.com/Nizar-DevOps/${REPOSITORY}.git" \
+                HEAD > /dev/null
+            done <<< "$MODULE_REPOSITORIES"
+
+            echo "All private module repositories verified"
           fi
 
           terraform init \
@@ -300,7 +361,7 @@ jobs:
           echo "Terraform initialization successful"
 
       # ========================================
-      # 10. VERIFY REMOTE STATE
+      # 11. VERIFY REMOTE STATE
       # ========================================
       - name: Verify Terraform state access
         shell: bash
@@ -314,15 +375,12 @@ jobs:
         run: |
           set -euo pipefail
 
-          if ! terraform state pull > /dev/null; then
-            echo "::error::Remote Terraform state unavailable"
-            exit 1
-          fi
+          terraform state pull > /dev/null
 
           echo "Remote Terraform state accessible"
 
       # ========================================
-      # 11. GENERATE DESTROY PLAN
+      # 12. GENERATE DESTROY PLAN
       # ========================================
       - name: Terraform Plan Destroy
         shell: bash
@@ -348,7 +406,7 @@ jobs:
           echo "Terraform destroy plan generated"
 
       # ========================================
-      # 12. VERIFY DESTROY PLAN
+      # 13. VERIFY DESTROY PLAN
       # ========================================
       - name: Verify Destroy Plan
         shell: bash
@@ -380,15 +438,10 @@ jobs:
 
           echo "Resources scheduled for deletion: $DESTROY_COUNT"
 
-          if [ "$DESTROY_COUNT" -eq 0 ]; then
-
-            if [ "$EXECUTE_DESTROY" = "true" ]; then
-              echo "::error::No resources to destroy"
-              exit 1
-            fi
-
-            echo "No resources scheduled for destruction"
-            exit 0
+          if [ "$DESTROY_COUNT" -eq 0 ] &&
+             [ "$EXECUTE_DESTROY" = "true" ]; then
+            echo "::error::No resources to destroy"
+            exit 1
           fi
 
           if ! jq -e \
@@ -402,7 +455,6 @@ jobs:
                 ] | sort
               ) == ($expected | sort)
             ' destroy-plan.json > /dev/null; then
-
             echo "::error::Destroy resource allowlist mismatch"
             exit 1
           fi
@@ -410,7 +462,7 @@ jobs:
           echo "Destroy resource allowlist verified"
 
       # ========================================
-      # 13. PREPARE ARTIFACT METADATA
+      # 14. PREPARE ARTIFACT METADATA
       # ========================================
       - name: Prepare Destroy Plan Artifact
         shell: bash
@@ -452,7 +504,7 @@ jobs:
           echo "Destroy plan metadata generated"
 
       # ========================================
-      # 14. GENERATE SUMMARY
+      # 15. GENERATE SUMMARY
       # ========================================
       - name: Generate Destroy Summary
         shell: bash
@@ -494,11 +546,10 @@ jobs:
                 | "- `" + .address + "`"
               ' destroy-plan.json
             fi
-
           } >> "$GITHUB_STEP_SUMMARY"
 
       # ========================================
-      # 15. CLEAN TEMPORARY JSON
+      # 16. CLEAN TEMPORARY JSON
       # ========================================
       - name: Remove temporary JSON
         if: always()
@@ -508,7 +559,7 @@ jobs:
           rm -f destroy-plan.json
 
       # ========================================
-      # 16. UPLOAD DESTROY PLAN
+      # 17. UPLOAD DESTROY PLAN
       # ========================================
       - name: Upload Destroy Plan
         uses: actions/upload-artifact@v4
@@ -611,7 +662,6 @@ jobs:
                [[ "$path" = *".."* ]] ||
                [[ "$path" = *\\* ]] ||
                [[ "$path" = *$'\n'* ]]; then
-
               echo "::error::Invalid Terraform path"
               exit 1
             fi
@@ -767,7 +817,58 @@ jobs:
           terraform_wrapper: false
 
       # ========================================
-      # 10. GENERATE GITHUB APP TOKEN
+      # 10. VERIFY MODULE REPOSITORIES
+      # ========================================
+      - name: Verify private module repositories
+        if: inputs.private_modules
+        shell: bash
+        env:
+          MODULE_REPOSITORIES: ${{ inputs.module_repositories }}
+          MODULES_APP_ID: ${{ secrets.MODULES_APP_ID }}
+          MODULES_APP_PRIVATE_KEY: ${{ secrets.MODULES_APP_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+
+          test -n "$MODULES_APP_ID" || {
+            echo "::error::MODULES_APP_ID is missing"
+            exit 1
+          }
+
+          test -n "$MODULES_APP_PRIVATE_KEY" || {
+            echo "::error::MODULES_APP_PRIVATE_KEY is missing"
+            exit 1
+          }
+
+          COUNT=0
+          declare -A SEEN_REPOSITORIES
+
+          while IFS= read -r REPOSITORY || [ -n "$REPOSITORY" ]; do
+            REPOSITORY="${REPOSITORY%$'\r'}"
+            [ -z "$REPOSITORY" ] && continue
+
+            if [[ ! "$REPOSITORY" =~ ^[A-Za-z0-9_.-]+$ ]]; then
+              echo "::error::Invalid module repository name"
+              exit 1
+            fi
+
+            if [[ -n "${SEEN_REPOSITORIES[$REPOSITORY]:-}" ]]; then
+              echo "::error::Duplicate repository: $REPOSITORY"
+              exit 1
+            fi
+
+            SEEN_REPOSITORIES["$REPOSITORY"]=1
+            COUNT=$((COUNT + 1))
+          done <<< "$MODULE_REPOSITORIES"
+
+          if [ "$COUNT" -eq 0 ]; then
+            echo "::error::No module repositories provided"
+            exit 1
+          fi
+
+          echo "Validated $COUNT private module repositories"
+
+      # ========================================
+      # 11. GENERATE GITHUB APP TOKEN
       # ========================================
       - name: Generate GitHub App token
         id: modules-token
@@ -777,11 +878,11 @@ jobs:
           app-id: ${{ secrets.MODULES_APP_ID }}
           private-key: ${{ secrets.MODULES_APP_PRIVATE_KEY }}
           owner: Nizar-DevOps
-          repositories: terraform-azurerm-static-site
+          repositories: ${{ inputs.module_repositories }}
           permission-contents: read
 
       # ========================================
-      # 11. TERRAFORM INIT
+      # 12. TERRAFORM INIT
       # ========================================
       - name: Terraform Init
         shell: bash
@@ -789,6 +890,7 @@ jobs:
         env:
           BACKEND_CONFIG: ${{ inputs.backend_config }}
           PRIVATE_MODULES: ${{ inputs.private_modules }}
+          MODULE_REPOSITORIES: ${{ inputs.module_repositories }}
           GH_APP_TOKEN: ${{ steps.modules-token.outputs.token }}
 
           ARM_USE_OIDC: "true"
@@ -800,7 +902,6 @@ jobs:
           set -euo pipefail
 
           if [ "$PRIVATE_MODULES" = "true" ]; then
-
             if [ -z "$GH_APP_TOKEN" ]; then
               echo "::error::GitHub App token is empty"
               exit 1
@@ -810,7 +911,6 @@ jobs:
 
             GIT_CONFIG_FILE=$(mktemp)
             chmod 600 "$GIT_CONFIG_FILE"
-
             trap 'rm -f "$GIT_CONFIG_FILE"' EXIT
 
             git config --file "$GIT_CONFIG_FILE" \
@@ -822,12 +922,18 @@ jobs:
 
             echo "Private module authentication configured"
 
-            git ls-remote \
-              "https://github.com/Nizar-DevOps/terraform-azurerm-static-site.git" \
-              HEAD > /dev/null
+            while IFS= read -r REPOSITORY || [ -n "$REPOSITORY" ]; do
+              REPOSITORY="${REPOSITORY%$'\r'}"
+              [ -z "$REPOSITORY" ] && continue
 
-            echo "Private module authentication verified"
+              echo "Verifying access to $REPOSITORY"
 
+              git ls-remote \
+                "https://github.com/Nizar-DevOps/${REPOSITORY}.git" \
+                HEAD > /dev/null
+            done <<< "$MODULE_REPOSITORIES"
+
+            echo "All private module repositories verified"
           fi
 
           terraform init \
@@ -840,7 +946,7 @@ jobs:
           echo "Terraform initialization successful"
 
       # ========================================
-      # 12. VERIFY DESTROY RESOURCES
+      # 13. VERIFY DESTROY RESOURCES
       # ========================================
       - name: Verify destroy resources
         shell: bash
@@ -894,7 +1000,7 @@ jobs:
           echo "Destroy resource allowlist verified"
 
       # ========================================
-      # 13. CLEAN TEMPORARY JSON
+      # 14. CLEAN TEMPORARY JSON
       # ========================================
       - name: Remove temporary destroy JSON
         if: always()
@@ -904,7 +1010,7 @@ jobs:
           rm -f destroy-review.json
 
       # ========================================
-      # 14. TERRAFORM DESTROY APPLY
+      # 15. TERRAFORM DESTROY APPLY
       # ========================================
       - name: Terraform Destroy Apply
         if: ${{ !inputs.dry_run }}
@@ -926,13 +1032,14 @@ jobs:
           echo "Terraform Destroy completed successfully"
 
       # ========================================
-      # 15. VERIFY TERRAFORM STATE
+      # 16. VERIFY DESTROYED RESOURCES
       # ========================================
-      - name: Verify Terraform state
+      - name: Verify destroyed resources
         if: ${{ !inputs.dry_run }}
         shell: bash
         working-directory: ${{ inputs.working_directory }}
         env:
+          EXPECTED_RESOURCES: ${{ inputs.expected_resources }}
           ARM_USE_OIDC: "true"
           ARM_USE_AZUREAD: "true"
           ARM_CLIENT_ID: ${{ vars.AZURE_APPLY_CLIENT_ID }}
@@ -943,9 +1050,17 @@ jobs:
 
           REMAINING=$(terraform state list)
 
-          if [ -n "$REMAINING" ]; then
-            echo "::error::Terraform state still contains resources"
-            exit 1
-          fi
+          while IFS= read -r RESOURCE; do
+            [ -z "$RESOURCE" ] && continue
 
-          echo "Terraform state is empty"
+            if printf '%s\n' "$REMAINING" |
+               grep -Fxq -- "$RESOURCE"; then
+              echo "::error::Resource still exists in Terraform state"
+              exit 1
+            fi
+          done < <(
+            printf '%s\n' "$EXPECTED_RESOURCES" |
+              jq -r '.[]'
+          )
+
+          echo "Approved resources are absent from Terraform state"

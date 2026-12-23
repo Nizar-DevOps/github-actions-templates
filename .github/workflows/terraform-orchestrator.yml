@@ -62,6 +62,12 @@ on:
         type: boolean
         default: false
 
+      module_repositories:
+        description: "Newline-separated private Terraform module repositories"
+        required: false
+        type: string
+        default: ""
+
     secrets:
       INFRACOST_API_KEY:
         required: true
@@ -96,6 +102,8 @@ jobs:
           WORKING_DIR: ${{ inputs.working_directory }}
           BACKEND_CONFIG: ${{ inputs.backend_config }}
           VAR_FILE: ${{ inputs.var_file }}
+          PRIVATE_MODULES: ${{ inputs.private_modules }}
+          MODULE_REPOSITORIES: ${{ inputs.module_repositories }}
         run: |
           set -euo pipefail
 
@@ -131,6 +139,47 @@ jobs:
             fi
           fi
 
+          # Validate private module repositories
+          if [ "$PRIVATE_MODULES" = "true" ]; then
+
+            if [ -z "$MODULE_REPOSITORIES" ]; then
+              echo "::error::module_repositories is required"
+              exit 1
+            fi
+
+            COUNT=0
+            declare -A SEEN_REPOSITORIES
+
+            while IFS= read -r REPOSITORY || [ -n "$REPOSITORY" ]; do
+
+              REPOSITORY="${REPOSITORY%$'\r'}"
+
+              [ -z "$REPOSITORY" ] && continue
+
+              if [[ ! "$REPOSITORY" =~ ^[A-Za-z0-9_.-]+$ ]]; then
+                echo "::error::Invalid module repository name"
+                exit 1
+              fi
+
+              if [[ -n "${SEEN_REPOSITORIES[$REPOSITORY]:-}" ]]; then
+                echo "::error::Duplicate module repository"
+                exit 1
+              fi
+
+              SEEN_REPOSITORIES["$REPOSITORY"]=1
+              COUNT=$((COUNT + 1))
+
+            done <<< "$MODULE_REPOSITORIES"
+
+            if [ "$COUNT" -eq 0 ]; then
+              echo "::error::No valid module repositories provided"
+              exit 1
+            fi
+
+            echo "Validated $COUNT private module repositories"
+
+          fi
+
           echo "Deployment request validated"
 
   # ========================================
@@ -151,6 +200,7 @@ jobs:
       working_directory: ${{ inputs.working_directory }}
       terraform_version: ${{ inputs.terraform_version }}
       private_modules: ${{ inputs.private_modules }}
+      module_repositories: ${{ inputs.module_repositories }}
 
     secrets:
       MODULES_APP_ID: ${{ secrets.MODULES_APP_ID }}
@@ -167,6 +217,12 @@ jobs:
     with:
       working_directory: ${{ inputs.working_directory }}
       fail_on_error: true
+      private_modules: ${{ inputs.private_modules }}
+      module_repositories: ${{ inputs.module_repositories }}
+
+    secrets:
+      MODULES_APP_ID: ${{ secrets.MODULES_APP_ID }}
+      MODULES_APP_PRIVATE_KEY: ${{ secrets.MODULES_APP_PRIVATE_KEY }}
 
   # ========================================
   # 4. TERRAFORM PLAN
@@ -186,6 +242,7 @@ jobs:
       plan_artifact: ${{ inputs.plan_artifact }}
       deployment_action: PLAN_ONLY
       private_modules: ${{ inputs.private_modules }}
+      module_repositories: ${{ inputs.module_repositories }}
 
     secrets:
       MODULES_APP_ID: ${{ secrets.MODULES_APP_ID }}
@@ -203,9 +260,13 @@ jobs:
       working_directory: ${{ inputs.working_directory }}
       var_file: ${{ inputs.var_file }}
       currency: EUR
+      private_modules: ${{ inputs.private_modules }}
+      module_repositories: ${{ inputs.module_repositories }}
 
     secrets:
       INFRACOST_API_KEY: ${{ secrets.INFRACOST_API_KEY }}
+      MODULES_APP_ID: ${{ secrets.MODULES_APP_ID }}
+      MODULES_APP_PRIVATE_KEY: ${{ secrets.MODULES_APP_PRIVATE_KEY }}
 
   # ========================================
   # 6. TERRAFORM APPLY
@@ -230,6 +291,7 @@ jobs:
       dry_run: ${{ inputs.dry_run }}
       allow_destroy: false
       private_modules: ${{ inputs.private_modules }}
+      module_repositories: ${{ inputs.module_repositories }}
 
     secrets:
       MODULES_APP_ID: ${{ secrets.MODULES_APP_ID }}
@@ -261,6 +323,7 @@ jobs:
       confirmation: ${{ inputs.confirmation }}
       dry_run: ${{ inputs.dry_run }}
       private_modules: ${{ inputs.private_modules }}
+      module_repositories: ${{ inputs.module_repositories }}
 
     secrets:
       MODULES_APP_ID: ${{ secrets.MODULES_APP_ID }}
@@ -292,6 +355,8 @@ jobs:
           DEPLOY_ACTION: ${{ inputs.action }}
           CONFIRMATION: ${{ inputs.confirmation }}
           DRY_RUN: ${{ inputs.dry_run }}
+          PRIVATE_MODULES: ${{ inputs.private_modules }}
+          MODULE_REPOSITORIES: ${{ inputs.module_repositories }}
 
           REQUEST_RESULT: ${{ needs.validate-request.result }}
           VALIDATION_RESULT: ${{ needs.validate.result }}
@@ -398,7 +463,27 @@ jobs:
             echo "| Action | $DEPLOY_ACTION |"
             echo "| Confirmation | $CONFIRMATION |"
             echo "| Dry-run | $DRY_RUN |"
+            echo "| Private modules | $PRIVATE_MODULES |"
             echo "| Commit | $GITHUB_SHA |"
+            echo ""
+            echo "### Private Module Repositories"
+            echo ""
+
+            if [ "$PRIVATE_MODULES" = "true" ]; then
+
+              while IFS= read -r REPOSITORY || [ -n "$REPOSITORY" ]; do
+
+                REPOSITORY="${REPOSITORY%$'\r'}"
+                [ -z "$REPOSITORY" ] && continue
+
+                echo "- $REPOSITORY"
+
+              done <<< "$MODULE_REPOSITORIES"
+
+            else
+              echo "Private module authentication disabled."
+            fi
+
             echo ""
             echo "### Workflow Results"
             echo ""
@@ -417,6 +502,7 @@ jobs:
             echo "**$STATUS**"
             echo ""
             echo "$DETAILS"
+
           } >> "$GITHUB_STEP_SUMMARY"
 
           if [ "$STATUS" != "SUCCESS" ]; then

@@ -56,6 +56,12 @@ on:
         type: boolean
         default: false
 
+      module_repositories:
+        description: "Newline-separated private Terraform module repositories"
+        required: false
+        type: string
+        default: ""
+
     secrets:
       MODULES_APP_ID:
         required: false
@@ -226,18 +232,14 @@ jobs:
           ACTUAL_BACKEND_SHA=$(sha256sum "$BACKEND_CONFIG" |
             awk '{print $1}')
 
-          EXPECTED_BACKEND_SHA=$(cat plan-backend-sha256.txt)
-
           test "$ACTUAL_BACKEND_SHA" = \
-            "$EXPECTED_BACKEND_SHA"
+            "$(cat plan-backend-sha256.txt)"
 
           ACTUAL_VAR_SHA=$(sha256sum "$VAR_FILE" |
             awk '{print $1}')
 
-          EXPECTED_VAR_SHA=$(cat plan-var-file-sha256.txt)
-
           test "$ACTUAL_VAR_SHA" = \
-            "$EXPECTED_VAR_SHA"
+            "$(cat plan-var-file-sha256.txt)"
 
           echo "Saved Terraform plan verified"
 
@@ -311,6 +313,7 @@ jobs:
         env:
           MODULES_APP_ID: ${{ secrets.MODULES_APP_ID }}
           MODULES_APP_PRIVATE_KEY: ${{ secrets.MODULES_APP_PRIVATE_KEY }}
+          MODULE_REPOSITORIES: ${{ inputs.module_repositories }}
         run: |
           set -euo pipefail
 
@@ -324,10 +327,57 @@ jobs:
             exit 1
           fi
 
+          if [ -z "$MODULE_REPOSITORIES" ]; then
+            echo "::error::module_repositories is missing"
+            exit 1
+          fi
+
           echo "GitHub App configuration verified"
 
       # ========================================
-      # 11. GENERATE GITHUB APP TOKEN
+      # 11. VERIFY PRIVATE MODULE REPOSITORIES
+      # ========================================
+      - name: Verify private module repositories
+        if: inputs.private_modules
+        shell: bash
+        env:
+          MODULE_REPOSITORIES: ${{ inputs.module_repositories }}
+        run: |
+          set -euo pipefail
+
+          COUNT=0
+          declare -A SEEN_REPOSITORIES
+
+          while IFS= read -r REPOSITORY || [ -n "$REPOSITORY" ]; do
+
+            REPOSITORY="${REPOSITORY%$'\r'}"
+
+            [ -z "$REPOSITORY" ] && continue
+
+            if [[ ! "$REPOSITORY" =~ ^[A-Za-z0-9_.-]+$ ]]; then
+              echo "::error::Invalid module repository name"
+              exit 1
+            fi
+
+            if [[ -n "${SEEN_REPOSITORIES[$REPOSITORY]:-}" ]]; then
+              echo "::error::Duplicate repository: $REPOSITORY"
+              exit 1
+            fi
+
+            SEEN_REPOSITORIES["$REPOSITORY"]=1
+            COUNT=$((COUNT + 1))
+
+          done <<< "$MODULE_REPOSITORIES"
+
+          if [ "$COUNT" -eq 0 ]; then
+            echo "::error::No module repositories provided"
+            exit 1
+          fi
+
+          echo "Validated $COUNT private module repositories"
+
+      # ========================================
+      # 12. GENERATE GITHUB APP TOKEN
       # ========================================
       - name: Generate GitHub App token
         id: modules-token
@@ -337,11 +387,11 @@ jobs:
           app-id: ${{ secrets.MODULES_APP_ID }}
           private-key: ${{ secrets.MODULES_APP_PRIVATE_KEY }}
           owner: Nizar-DevOps
-          repositories: terraform-azurerm-static-site
+          repositories: ${{ inputs.module_repositories }}
           permission-contents: read
 
-           # ========================================
-      # 12. INITIALIZE REMOTE BACKEND
+      # ========================================
+      # 13. INITIALIZE REMOTE BACKEND
       # ========================================
       - name: Terraform Init
         shell: bash
@@ -349,6 +399,7 @@ jobs:
         env:
           BACKEND_CONFIG: ${{ inputs.backend_config }}
           PRIVATE_MODULES: ${{ inputs.private_modules }}
+          MODULE_REPOSITORIES: ${{ inputs.module_repositories }}
           GH_APP_TOKEN: ${{ steps.modules-token.outputs.token }}
 
           ARM_USE_OIDC: "true"
@@ -368,14 +419,11 @@ jobs:
 
             echo "::add-mask::$GH_APP_TOKEN"
 
-            # Temporary Git configuration
             GIT_CONFIG_FILE=$(mktemp)
             chmod 600 "$GIT_CONFIG_FILE"
 
-            # Remove credentials when this step exits
             trap 'rm -f "$GIT_CONFIG_FILE"' EXIT
 
-            # Configure authentication for Nizar-DevOps repositories
             git config --file "$GIT_CONFIG_FILE" \
               url."https://x-access-token:${GH_APP_TOKEN}@github.com/Nizar-DevOps/".insteadOf \
               "https://github.com/Nizar-DevOps/"
@@ -385,12 +433,21 @@ jobs:
 
             echo "Private module authentication configured"
 
-            # Verify private repository access
-            git ls-remote \
-              "https://github.com/Nizar-DevOps/terraform-azurerm-static-site.git" \
-              HEAD > /dev/null
+            while IFS= read -r REPOSITORY || [ -n "$REPOSITORY" ]; do
 
-            echo "Private module authentication verified"
+              REPOSITORY="${REPOSITORY%$'\r'}"
+
+              [ -z "$REPOSITORY" ] && continue
+
+              echo "Verifying access to $REPOSITORY"
+
+              git ls-remote \
+                "https://github.com/Nizar-DevOps/${REPOSITORY}.git" \
+                HEAD > /dev/null
+
+            done <<< "$MODULE_REPOSITORIES"
+
+            echo "All private module repositories verified"
 
           fi
 
@@ -402,8 +459,9 @@ jobs:
             -no-color
 
           echo "Terraform initialization successful"
+
       # ========================================
-      # 13. VERIFY TERRAFORM STATE
+      # 14. VERIFY TERRAFORM STATE
       # ========================================
       - name: Verify Terraform state access
         shell: bash
@@ -422,7 +480,7 @@ jobs:
           echo "Terraform remote state is accessible"
 
       # ========================================
-      # 14. VERIFY TERRAFORM PLAN ACTIONS
+      # 15. VERIFY TERRAFORM PLAN ACTIONS
       # ========================================
       - name: Verify Terraform plan actions
         shell: bash
@@ -467,7 +525,7 @@ jobs:
           echo "Terraform plan actions verified"
 
       # ========================================
-      # 15. CLEAN TEMPORARY JSON
+      # 16. CLEAN TEMPORARY JSON
       # ========================================
       - name: Remove temporary Terraform plan JSON
         if: always()
@@ -477,7 +535,7 @@ jobs:
           rm -f tfplan-review.json
 
       # ========================================
-      # 16. VERIFY DEPLOYMENT MODE
+      # 17. VERIFY DEPLOYMENT MODE
       # ========================================
       - name: Verify deployment mode
         shell: bash
@@ -494,7 +552,7 @@ jobs:
           fi
 
       # ========================================
-      # 17. TERRAFORM APPLY
+      # 18. TERRAFORM APPLY
       # ========================================
       - name: Terraform Apply
         if: ${{ !inputs.dry_run }}
@@ -516,7 +574,7 @@ jobs:
           echo "Terraform Apply completed successfully"
 
       # ========================================
-      # 18. TERRAFORM OUTPUT
+      # 19. TERRAFORM OUTPUT
       # ========================================
       - name: Terraform Output
         if: ${{ !inputs.dry_run }}
