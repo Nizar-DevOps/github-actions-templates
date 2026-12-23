@@ -282,7 +282,7 @@ jobs:
           app-id: ${{ secrets.MODULES_APP_ID }}
           private-key: ${{ secrets.MODULES_APP_PRIVATE_KEY }}
           owner: Nizar-DevOps
-          repositories: terraform-azurerm-modules
+          repositories: terraform-azurerm-static-site
           permission-contents: read
 
       # ========================================
@@ -312,22 +312,35 @@ jobs:
               exit 1
             fi
 
+            echo "::add-mask::$GH_APP_TOKEN"
+
             # Temporary Git configuration
             GIT_CONFIG_FILE=$(mktemp)
             chmod 600 "$GIT_CONFIG_FILE"
 
-            # Remove credentials when this step exits
+            # Remove credentials when the step exits
             trap 'rm -f "$GIT_CONFIG_FILE"' EXIT
 
+            # Configure authentication for organization repositories
             git config --file "$GIT_CONFIG_FILE" \
-              url."https://x-access-token:${GH_APP_TOKEN}@github.com/Nizar-DevOps/terraform-azurerm-modules.git".insteadOf \
-              "https://github.com/Nizar-DevOps/terraform-azurerm-modules.git"
+              url."https://x-access-token:${GH_APP_TOKEN}@github.com/Nizar-DevOps/".insteadOf \
+              "https://github.com/Nizar-DevOps/"
 
             export GIT_CONFIG_GLOBAL="$GIT_CONFIG_FILE"
+            export GIT_TERMINAL_PROMPT=0
 
             echo "Private module authentication configured"
 
+            # Verify private repository access
+            git ls-remote \
+              "https://github.com/Nizar-DevOps/terraform-azurerm-static-site.git" \
+              HEAD > /dev/null
+
+            echo "Private module authentication verified"
+
           fi
+
+          echo "Initializing Terraform..."
 
           terraform init \
             -backend-config="$BACKEND_CONFIG" \
